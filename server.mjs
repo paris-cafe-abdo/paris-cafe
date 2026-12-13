@@ -222,9 +222,11 @@ async function dayReport(key) {
             byProduct[line.name] = entry;
         }
     };
+    let creditTotal = 0;
     for (const s of sessions) {
         const orders = await sessionOrders(s.id);
         const items = ordersTotal(orders);
+        if (isCredit(s.payment)) creditTotal += (Number(s.taken) || 0) + items;
         play += Number(s.taken) || 0;
         orderSales += items;
         addLines(orders);
@@ -237,6 +239,7 @@ async function dayReport(key) {
     }
     for (const sale of sales) {
         const lines = JSON.parse(sale.lines);
+        if (isCredit(sale.payment)) creditTotal += Number(sale.total) || 0;
         orderSales = r2(orderSales + Number(sale.total) || 0);
         addLines(lines);
         receipts.push({ id: sale.id, kind: 'sale', at: Number(sale.at), device: null, customer: '', seconds: 0, computed: Number(sale.total), taken: Number(sale.total), orders: lines, total: Number(sale.total), by: sale.sold_by });
@@ -259,9 +262,16 @@ async function dayReport(key) {
             difference: row.handed === null ? null : r2(Number(row.handed) - (Number(row.expected) || 0)),
         });
     }
+    const debtCollected = await debtCashInRange(from, to);
+    const debtRows = await many('SELECT * FROM debts WHERE created_at >= ? AND created_at < ? ORDER BY created_at', [from, to]);
     return {
         date: key,
         shifts,
+        credit: r2(creditTotal),
+        cash: r2(play + orderSales - creditTotal),
+        debtCollected,
+        cashInHand: r2(play + orderSales - creditTotal + debtCollected),
+        newDebts: debtRows.map((row) => ({ id: row.id, name: row.name, amount: Number(row.amount) || 0, createdAt: Number(row.created_at), createdBy: row.created_by || '' })),
         total: r2(play + orderSales),
         play: r2(play),
         sales: r2(orderSales),
@@ -295,12 +305,30 @@ async function openShift() {
 }
 
 async function shiftTotals(shiftId) {
-    const sessions = await many('SELECT taken, computed, seconds FROM sessions WHERE shift_id = ? AND closed_at IS NOT NULL', [shiftId]);
-    const orders = await many('SELECT o.price, o.qty FROM session_orders o JOIN sessions s ON s.id = o.session_id WHERE s.shift_id = ? AND s.closed_at IS NOT NULL', [shiftId]);
-    const sales = await many('SELECT total FROM sales WHERE shift_id = ?', [shiftId]);
-    const play = r2(sessions.reduce((sum, row) => sum + (Number(row.taken) || 0), 0));
-    const drinks = r2(orders.reduce((sum, row) => sum + Number(row.price) * Number(row.qty), 0) + sales.reduce((sum, row) => sum + (Number(row.total) || 0), 0));
-    return { play, drinks, expected: r2(play + drinks), sessions: sessions.length, seconds: sessions.reduce((sum, row) => sum + (Number(row.seconds) || 0), 0) };
+    const sessions = await many('SELECT taken, computed, seconds, payment FROM sessions WHERE shift_id = ? AND closed_at IS NOT NULL', [shiftId]);
+    const orders = await many('SELECT o.price, o.qty, s.payment FROM session_orders o JOIN sessions s ON s.id = o.session_id WHERE s.shift_id = ? AND s.closed_at IS NOT NULL', [shiftId]);
+    const sales = await many('SELECT total, payment FROM sales WHERE shift_id = ?', [shiftId]);
+    const cashSessions = sessions.filter((row) => !isCredit(row.payment));
+    const cashOrders = orders.filter((row) => !isCredit(row.payment));
+    const cashSales = sales.filter((row) => !isCredit(row.payment));
+    const play = r2(cashSessions.reduce((sum, row) => sum + (Number(row.taken) || 0), 0));
+    const drinks = r2(cashOrders.reduce((sum, row) => sum + Number(row.price) * Number(row.qty), 0) + cashSales.reduce((sum, row) => sum + (Number(row.total) || 0), 0));
+    const credit = r2(
+        sessions.filter((row) => isCredit(row.payment)).reduce((sum, row) => sum + (Number(row.taken) || 0), 0)
+        + orders.filter((row) => isCredit(row.payment)).reduce((sum, row) => sum + Number(row.price) * Number(row.qty), 0)
+        + sales.filter((row) => isCredit(row.payment)).reduce((sum, row) => sum + (Number(row.total) || 0), 0)
+    );
+    const collected = await debtCashInRange(0, 0, shiftId);
+    return {
+        play,
+        drinks,
+        credit,
+        collected,
+        expected: r2(play + drinks + collected),
+        salesTotal: r2(play + drinks + credit),
+        sessions: sessions.length,
+        seconds: sessions.reduce((sum, row) => sum + (Number(row.seconds) || 0), 0),
+    };
 }
 
 async function shiftsInRange(from, to) {
@@ -326,16 +354,71 @@ async function shiftsInRange(from, to) {
     return out;
 }
 
+const isCredit = (payment) => String(payment || '').toLowerCase() === 'credit';
+
+async function createDebt({ name, phone, note, amount, me, shiftId, source, sourceId }) {
+    const clean = String(name || '').trim();
+    if (!clean) return null;
+    const id = randomUUID();
+    await run('INSERT INTO debts (id, name, phone, note, amount, paid, created_at, created_by, shift_id, source, source_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)', [id, clean, String(phone || ''), String(note || ''), r2(amount), 0, Date.now(), me ? me.name : '', shiftId || null, source, sourceId]);
+    await logAudit(me, 'debt.new', `${clean} · ${r2(amount)} ج.م · ${source === 'session' ? 'جلسة' : 'بيع سريع'}`);
+    return id;
+}
+
+async function debtsSummary(onlyOpen = true) {
+    const rows = await many('SELECT * FROM debts ORDER BY created_at DESC LIMIT 500', []);
+    const list = rows.map((row) => ({
+        id: row.id,
+        name: row.name,
+        phone: row.phone || '',
+        note: row.note || '',
+        amount: Number(row.amount) || 0,
+        paid: Number(row.paid) || 0,
+        remaining: r2((Number(row.amount) || 0) - (Number(row.paid) || 0)),
+        createdAt: Number(row.created_at),
+        createdBy: row.created_by || '',
+        settledAt: row.settled_at === null ? null : Number(row.settled_at),
+        source: row.source || '',
+    })).filter((row) => (onlyOpen ? row.remaining > 0.009 : true));
+    const totalOpen = r2(list.reduce((sum, row) => sum + row.remaining, 0));
+    return { debts: list, totalOpen };
+}
+
+async function debtCashInRange(from, to, shiftId = null) {
+    const rows = shiftId
+        ? await many('SELECT amount FROM debt_payments WHERE shift_id = ?', [shiftId])
+        : await many('SELECT amount FROM debt_payments WHERE at >= ? AND at < ?', [from, to]);
+    return r2(rows.reduce((sum, row) => sum + (Number(row.amount) || 0), 0));
+}
+
 async function daySummary(key) {
     const from = startOfDay(key);
     const to = from + 24 * 3600 * 1000;
-    const sessions = await many('SELECT taken, computed, seconds FROM sessions WHERE closed_at >= ? AND closed_at < ?', [from, to]);
-    const sales = await many('SELECT total FROM sales WHERE at >= ? AND at < ?', [from, to]);
-    const orders = await many('SELECT o.price, o.qty FROM session_orders o JOIN sessions s ON s.id = o.session_id WHERE s.closed_at >= ? AND s.closed_at < ?', [from, to]);
+    const sessions = await many('SELECT taken, computed, seconds, payment FROM sessions WHERE closed_at >= ? AND closed_at < ?', [from, to]);
+    const sales = await many('SELECT total, payment FROM sales WHERE at >= ? AND at < ?', [from, to]);
+    const orders = await many('SELECT o.price, o.qty, s.payment FROM session_orders o JOIN sessions s ON s.id = o.session_id WHERE s.closed_at >= ? AND s.closed_at < ?', [from, to]);
     const play = r2(sessions.reduce((sum, row) => sum + (Number(row.taken) || 0), 0));
     const saleTotal = r2(sales.reduce((sum, row) => sum + (Number(row.total) || 0), 0));
     const orderTotal = r2(orders.reduce((sum, row) => sum + Number(row.price) * Number(row.qty), 0));
-    return { date: key, total: r2(play + saleTotal + orderTotal), play, sales: r2(saleTotal + orderTotal), sessions: sessions.length, receipts: sessions.length + sales.length };
+    const credit = r2(
+        sessions.filter((row) => isCredit(row.payment)).reduce((sum, row) => sum + (Number(row.taken) || 0), 0)
+        + sales.filter((row) => isCredit(row.payment)).reduce((sum, row) => sum + (Number(row.total) || 0), 0)
+        + orders.filter((row) => isCredit(row.payment)).reduce((sum, row) => sum + Number(row.price) * Number(row.qty), 0)
+    );
+    const debtCollected = await debtCashInRange(from, to);
+    const total = r2(play + saleTotal + orderTotal);
+    return {
+        date: key,
+        total,
+        play,
+        sales: r2(saleTotal + orderTotal),
+        credit,
+        cash: r2(total - credit),
+        debtCollected,
+        cashInHand: r2(total - credit + debtCollected),
+        sessions: sessions.length,
+        receipts: sessions.length + sales.length,
+    };
 }
 
 async function logAudit(me, action, detail) {
@@ -450,12 +533,16 @@ async function rangeReport(from, to) {
     let sales = 0;
     let sessions = 0;
     let seconds = 0;
+    let credit = 0;
+    let debtCollected = 0;
     for (let key = dateKey(from); startOfDay(key) < to; key = addDays(key, 1)) {
         const day = await dayReport(key);
         days.push({ date: day.date, total: day.total, play: day.play, sales: day.sales, sessions: day.sessions, seconds: day.seconds });
         total = r2(total + day.total);
         play = r2(play + day.play);
         sales = r2(sales + day.sales);
+        credit = r2(credit + (day.credit || 0));
+        debtCollected = r2(debtCollected + (day.debtCollected || 0));
         sessions += day.sessions;
         seconds += day.seconds;
         for (const row of day.byProduct) {
@@ -490,6 +577,10 @@ async function rangeReport(from, to) {
         seconds,
         products: [...rows, ...extra],
         byCategory: Object.entries(byCategory).map(([name, money]) => ({ name, money })).sort((a, b) => b.money - a.money),
+        credit,
+        cash: r2(total - credit),
+        debtCollected,
+        cashInHand: r2(total - credit + debtCollected),
         byDevice: Object.values(byDevice).sort((a, b) => a.device - b.device),
         shifts: shiftRows,
         shiftsSummary: {
@@ -531,6 +622,30 @@ const monthReport = (key) => rangeReport(startOfMonth(key), startOfDay(nextMonth
             await run('UPDATE shifts SET closed_at = ?, closed_by = ?, handed = ?, expected = ?, note = ? WHERE id = ?', [Date.now(), me.name, r2(handed), totals.expected, String(body.note || ''), row.id]);
             await logAudit(me, 'shift.close', `قفل شفت ${row.opened_by} · متوقع ${totals.expected} · اتسلم ${r2(handed)} · فرق ${r2(handed - totals.expected)}`);
             return json(res, 200, { expected: totals.expected, handed: r2(handed), difference: r2(handed - totals.expected), play: totals.play, drinks: totals.drinks });
+        }
+
+        if (path === '/api/debts' && req.method === 'GET') {
+            if (me.role !== 'owner') return json(res, 403, { error: 'للمالك بس' });
+            return json(res, 200, await debtsSummary(true));
+        }
+
+        const debtPay = path.match(/^\/api\/debts\/([\w-]+)\/pay$/);
+        if (debtPay && req.method === 'POST') {
+            if (me.role !== 'owner') return json(res, 403, { error: 'للمالك بس' });
+            const body = await readBody(req);
+            const debt = await one('SELECT * FROM debts WHERE id = ?', [debtPay[1]]);
+            if (!debt) return json(res, 404, { error: 'الدين مش موجود' });
+            const remaining = r2((Number(debt.amount) || 0) - (Number(debt.paid) || 0));
+            const amount = body.amount === undefined || String(body.amount).trim() === '' ? remaining : Number(body.amount);
+            if (!Number.isFinite(amount) || amount <= 0) return json(res, 400, { error: 'المبلغ غلط' });
+            if (amount > remaining + 0.009) return json(res, 400, { error: 'المبلغ أكبر من الباقي (' + remaining + ')' });
+            const shift = await openShift();
+            await run('INSERT INTO debt_payments (id, debt_id, at, amount, by, shift_id) VALUES (?,?,?,?,?,?)', [randomUUID(), debt.id, Date.now(), r2(amount), me.name, shift ? shift.id : null]);
+            const paid = r2((Number(debt.paid) || 0) + amount);
+            const settled = paid >= (Number(debt.amount) || 0) - 0.009;
+            await run('UPDATE debts SET paid = ?, settled_at = ? WHERE id = ?', [paid, settled ? Date.now() : null, debt.id]);
+            await logAudit(me, 'debt.pay', `${debt.name} · دفع ${r2(amount)} · الباقي ${r2((Number(debt.amount) || 0) - paid)}`);
+            return json(res, 200, { paid, remaining: r2((Number(debt.amount) || 0) - paid), settled });
         }
 
         if (path === '/api/audit' && req.method === 'GET') {
@@ -646,7 +761,7 @@ const monthReport = (key) => rangeReport(startOfMonth(key), startOfDay(nextMonth
 
         const closeMatch = path.match(/^\/api\/sessions\/([\w-]+)\/close$/);
         if (closeMatch && req.method === 'POST') {
-            const { taken } = await readBody(req);
+            const { taken, payment, debtName, debtPhone, debtNote } = await readBody(req);
             const session = await one('SELECT * FROM sessions WHERE id = ? AND closed_at IS NULL', [closeMatch[1]]);
             if (!session) return json(res, 404, { error: 'الجلسة مش موجودة' });
             const settings = await getSettings();
@@ -656,13 +771,20 @@ const monthReport = (key) => rangeReport(startOfMonth(key), startOfDay(nextMonth
             const computed = playAmount(Number(session.rate), seconds, settings.rounding);
             const value = taken === undefined || taken === null || taken === '' ? computed : Number(taken);
             if (!Number.isFinite(value) || value < 0) return json(res, 400, { error: 'المبلغ غلط' });
-            await run('UPDATE sessions SET closed_at = ?, closed_by = ?, seconds = ?, computed = ?, taken = ? WHERE id = ?', [now, me.name, seconds, computed, r2(value), session.id]);
-            await logAudit(me, 'session.close', `جهاز ${session.device} · محسوب ${computed} · اتاخد ${r2(value)} · ${Math.round(seconds / 60)} دقيقة`);
-            return json(res, 200, { computed, taken: r2(value), orders: ordersTotal(await sessionOrders(session.id)), seconds });
+            const ordersValue = ordersTotal(await sessionOrders(session.id));
+            const credit = isCredit(payment);
+            if (credit && !String(debtName || '').trim()) return json(res, 400, { error: 'اكتب اسم اللي خد بالدين' });
+            await run('UPDATE sessions SET closed_at = ?, closed_by = ?, seconds = ?, computed = ?, taken = ?, payment = ? WHERE id = ?', [now, me.name, seconds, computed, r2(value), credit ? 'credit' : 'cash', session.id]);
+            let debtId = null;
+            if (credit) {
+                debtId = await createDebt({ name: debtName, phone: debtPhone, note: debtNote, amount: r2(value + ordersValue), me, shiftId: session.shift_id, source: 'session', sourceId: session.id });
+            }
+            await logAudit(me, 'session.close', `جهاز ${session.device} · محسوب ${computed} · ${credit ? 'دين على ' + String(debtName).trim() : 'اتاخد ' + r2(value)} · ${Math.round(seconds / 60)} دقيقة`);
+            return json(res, 200, { computed, taken: r2(value), orders: ordersValue, seconds, credit, debtId });
         }
 
         if (path === '/api/sales' && req.method === 'POST') {
-            const { lines } = await readBody(req);
+            const { lines, payment, debtName, debtPhone, debtNote } = await readBody(req);
             if (!Array.isArray(lines) || !lines.length) return json(res, 400, { error: 'السلة فاضية' });
             const products = (await getSettings()).products;
             const clean = [];
@@ -674,9 +796,13 @@ const monthReport = (key) => rangeReport(startOfMonth(key), startOfDay(nextMonth
             const total = ordersTotal(clean);
             const id = randomUUID();
             const saleShift = await openShift();
-            await run('INSERT INTO sales (id, at, lines, total, sold_by, shift_id) VALUES (?,?,?,?,?,?)', [id, Date.now(), JSON.stringify(clean), total, me.name, saleShift ? saleShift.id : null]);
-            await logAudit(me, 'sale', `بيع سريع ${total} ج.م · ${clean.reduce((sum, line) => sum + line.qty, 0)} صنف`);
-            return json(res, 200, { id, total });
+            const credit = isCredit(payment);
+            if (credit && !String(debtName || '').trim()) return json(res, 400, { error: 'اكتب اسم اللي خد بالدين' });
+            await run('INSERT INTO sales (id, at, lines, total, sold_by, shift_id, payment) VALUES (?,?,?,?,?,?,?)', [id, Date.now(), JSON.stringify(clean), total, me.name, saleShift ? saleShift.id : null, credit ? 'credit' : 'cash']);
+            let debtId = null;
+            if (credit) debtId = await createDebt({ name: debtName, phone: debtPhone, note: debtNote, amount: total, me, shiftId: saleShift ? saleShift.id : null, source: 'sale', sourceId: id });
+            await logAudit(me, 'sale', `بيع سريع ${total} ج.م · ${clean.reduce((sum, line) => sum + line.qty, 0)} صنف${credit ? ' · دين على ' + String(debtName).trim() : ''}`);
+            return json(res, 200, { id, total, credit, debtId });
         }
 
         if (path === '/api/settings' && req.method === 'PUT') {

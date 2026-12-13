@@ -50,6 +50,30 @@ CREATE TABLE IF NOT EXISTS sales (
   total DOUBLE PRECISION NOT NULL,
   sold_by TEXT
 );
+CREATE TABLE IF NOT EXISTS debts (
+  id TEXT PRIMARY KEY,
+  seq ${pg ? 'BIGSERIAL' : 'INTEGER'},
+  name TEXT NOT NULL,
+  phone TEXT,
+  note TEXT,
+  amount DOUBLE PRECISION NOT NULL,
+  paid DOUBLE PRECISION NOT NULL DEFAULT 0,
+  created_at BIGINT NOT NULL,
+  created_by TEXT,
+  shift_id TEXT,
+  source TEXT,
+  source_id TEXT,
+  settled_at BIGINT
+);
+CREATE TABLE IF NOT EXISTS debt_payments (
+  id TEXT PRIMARY KEY,
+  seq ${pg ? 'BIGSERIAL' : 'INTEGER'},
+  debt_id TEXT NOT NULL,
+  at BIGINT NOT NULL,
+  amount DOUBLE PRECISION NOT NULL,
+  by TEXT,
+  shift_id TEXT
+);
 CREATE TABLE IF NOT EXISTS shifts (
   id TEXT PRIMARY KEY,
   seq ${pg ? 'BIGSERIAL' : 'INTEGER'},
@@ -96,6 +120,8 @@ export async function initDb({ databaseUrl, sqlitePath }) {
         await pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS planned_seconds INTEGER');
         await pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS shift_id TEXT');
         await pool.query('ALTER TABLE sales ADD COLUMN IF NOT EXISTS shift_id TEXT');
+        await pool.query("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS payment TEXT");
+        await pool.query("ALTER TABLE sales ADD COLUMN IF NOT EXISTS payment TEXT");
         return { mode };
     }
     mode = 'sqlite';
@@ -108,6 +134,8 @@ export async function initDb({ databaseUrl, sqlitePath }) {
     try { sqlite.exec('ALTER TABLE sessions ADD COLUMN planned_seconds INTEGER'); } catch { /* already there */ }
     try { sqlite.exec('ALTER TABLE sessions ADD COLUMN shift_id TEXT'); } catch { /* already there */ }
     try { sqlite.exec('ALTER TABLE sales ADD COLUMN shift_id TEXT'); } catch { /* already there */ }
+    try { sqlite.exec('ALTER TABLE sessions ADD COLUMN payment TEXT'); } catch { /* already there */ }
+    try { sqlite.exec('ALTER TABLE sales ADD COLUMN payment TEXT'); } catch { /* already there */ }
     return { mode };
 }
 

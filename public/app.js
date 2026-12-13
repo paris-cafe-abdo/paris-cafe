@@ -11,7 +11,8 @@ const S = {
     cart: {},
     flash: '',
     error: '',
-    form: { loginName: '', loginPin: '', newName: '', newPin: '', closeValue: '', customer: '', restore: '', setupName: '', setupPin: '', setupPin2: '', startMinutes: '', openingCash: '', handed: '', shiftNote: '' },
+    form: { loginName: '', loginPin: '', newName: '', newPin: '', closeValue: '', customer: '', restore: '', setupName: '', setupPin: '', setupPin2: '', startMinutes: '', openingCash: '', handed: '', shiftNote: '', payMode: 'cash', debtName: '', debtPhone: '', debtNote: '', debtPay: '' },
+    debts: null,
     setup: null,
     products: null,
     report: { week: null, month: null },
@@ -144,6 +145,11 @@ async function loadDay() {
     render();
 }
 
+async function loadDebts() {
+    try { S.debts = await api('/api/debts'); } catch (error) { S.error = error.message; }
+    render();
+}
+
 async function loadAudit() {
     try { S.audit = (await api('/api/audit?limit=300')).entries; } catch (error) { S.error = error.message; }
     render();
@@ -213,7 +219,7 @@ function header() {
     const owner = S.me && S.me.role === 'owner';
     const today = new Date().toLocaleDateString('ar-EG-u-nu-latn', { weekday: 'long', day: 'numeric', month: 'long' });
     const tabs = [['board', 'الأجهزة'], ['sale', 'بيع سريع']];
-    if (owner) tabs.push(['day', 'حساب اليوم'], ['week', 'الأسبوع'], ['month', 'الشهر'], ['audit', 'السجل'], ['settings', 'الإعدادات']);
+    if (owner) tabs.push(['day', 'حساب اليوم'], ['week', 'الأسبوع'], ['month', 'الشهر'], ['debts', 'الديون'], ['audit', 'السجل'], ['settings', 'الإعدادات']);
     const current = S.view.name === 'device' || S.view.name === 'close' ? 'board' : S.view.name;
     return `<h1>${esc(shopTitle())}</h1>
     <p class="head-fact">${esc(today)} · ${esc(owner ? S.data.settings.ownerName : 'موظف')}</p>
@@ -362,6 +368,21 @@ function deviceView() {
     </div>`;
 }
 
+function payBlock(total) {
+    const credit = S.form.payMode === 'credit';
+    return `<div class="block">
+        <p class="block-label">طريقة الدفع · الإجمالي ${money(total)}</p>
+        <div class="row-buttons">
+            <button class="btn small ${credit ? '' : 'primary'}" data-a="set-pay:cash">كاش</button>
+            <button class="btn small ${credit ? 'primary' : ''}" data-a="set-pay:credit">دين</button>
+        </div>
+        ${credit ? `<div class="field"><label for="dn">اسم اللي خد بالدين</label><input id="dn" data-f="debtName" value="${esc(S.form.debtName)}" placeholder="مثال: محمد"></div>
+        <div class="field"><label for="dp">تليفون (اختياري)</label><input id="dp" data-f="debtPhone" inputmode="tel" value="${esc(S.form.debtPhone)}"></div>
+        <div class="field"><label for="dno">ملاحظة (اختياري)</label><input id="dno" data-f="debtNote" value="${esc(S.form.debtNote)}"></div>
+        <p class="muted">الدين مش بيتحسب نقدية في الدرج، بيتحسب مبيعات وبيتسجل على الاسم لحد ما يدفع.</p>` : ''}
+    </div>`;
+}
+
 function closeView() {
     const n = S.view.device;
     const s = S.data.active.find((x) => x.device === n);
@@ -395,8 +416,9 @@ function closeView() {
             <div class="field"><label for="cv">المبلغ النهائي للعب (ج.م)</label><input id="cv" data-f="closeValue" inputmode="decimal" value="${esc(S.form.closeValue === '' ? String(s.computed) : S.form.closeValue)}"></div>
             ${diff !== 0 && Number.isFinite(value) ? `<p class="muted">${diff < 0 ? 'خصم ' + money(Math.abs(diff)) : 'زيادة ' + money(diff)} عن المحسوب، والاتنين بيتسجلوا في اليومية.</p>` : ''}
         </div>
+        ${total === null ? '' : payBlock(total)}
         <div class="total"><span>الإجمالي</span><b>${total === null ? '—' : money(total)}</b></div>
-        <div class="block"><button class="btn primary" data-a="confirm-close" ${total === null ? 'disabled' : ''}>تحصيل وانهاء الجلسة</button></div>
+        <div class="block"><button class="btn primary" data-a="confirm-close" ${total === null ? 'disabled' : ''}>${S.form.payMode === 'credit' ? 'تسجيل الدين وانهاء الجلسة' : 'تحصيل وانهاء الجلسة'}</button></div>
     </div>`;
 }
 
@@ -419,8 +441,9 @@ function saleView() {
         <div class="panel-top"><div><p class="kicker">من غير جهاز</p><h3>بيع سريع</h3></div>${lines.length ? '<button class="btn ghost small" data-a="sale-clear">فضّي السلة</button>' : ''}</div>
         ${priced.length ? groups : '<p class="empty">مفيش منتجات بأسعار. ضيف مشروباتك من الإعدادات.</p>'}
         ${cart}
+        ${payBlock(total)}
         <div class="total"><span>الإجمالي</span><b>${money(total)}</b></div>
-        <div class="block"><button class="btn primary" data-a="sale-collect" ${lines.length ? '' : 'disabled'}>تحصيل</button></div>
+        <div class="block"><button class="btn primary" data-a="sale-collect" ${lines.length ? '' : 'disabled'}>${S.form.payMode === 'credit' ? 'تسجيل الدين' : 'تحصيل'}</button></div>
     </div>`;
 }
 
@@ -441,6 +464,7 @@ function dayView() {
         <div class="figure"><span class="k">المبيعات</span><span class="v">${money(day.sales)}</span><span class="n">طلبات ومشروبات</span></div>
         <div class="figure"><span class="k">جلسات مفتوحة دلوقتي</span><span class="v">${money(r2(S.data.active.reduce((a, s) => a + s.computed + s.ordersTotal, 0)))}</span><span class="n">${S.data.active.length} جهاز لسه بيحسب</span></div>
     </div>
+    ${(day.credit || day.debtCollected) ? `<p class="muted">كاش ${money(day.cash)} · دين ${money(day.credit)}${day.debtCollected ? ' · تحصيل ديون ' + money(day.debtCollected) : ''} · النقدية اللي في الدرج ${money(day.cashInHand)}</p>` : ''}
     ${day.discount ? `<p class="muted">${day.discount < 0 ? 'خصم ' + money(Math.abs(day.discount)) : 'زيادة ' + money(day.discount)} على إجمالي الجلسات النهارده.</p>` : ''}
     <div class="block"><p class="block-label">الشفتات</p>${(day.shifts || []).map((sh) => `<div class="line">
         <div class="line-main"><span class="line-name">${esc(sh.openedBy)}</span><span class="line-note">${clock(sh.openedAt)}${sh.closedAt ? ' → ' + clock(sh.closedAt) : ' · لسه مفتوح'} · لعب ${money(sh.play)} · مشروبات ${money(sh.drinks)}${sh.handed !== null ? ' · اتسلم ' + money(sh.handed) + (sh.difference ? ' (فرق ' + money(sh.difference) + ')' : '') : ''}</span></div>
@@ -522,6 +546,22 @@ function auditView() {
         <span class="line-note">${esc(e.detail || '')} · ${esc(e.actor || '')} · ${new Date(e.at).toLocaleString('ar-EG-u-nu-latn', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })}</span></div>
     </div>`).join('');
     return `<div class="block"><p class="block-label">كل حركة على النظام</p>${rows || '<p class="empty">مفيش حركات مسجلة لسه.</p>'}</div>`;
+}
+
+function debtsView() {
+    if (!S.debts) return '<p class="muted">بنجهّب الديون…</p>';
+    const rows = S.debts.debts.map((d) => `<div class="line">
+        <div class="line-main"><span class="line-name">${esc(d.name)}${d.phone ? ' · ' + esc(d.phone) : ''}</span>
+        <span class="line-note">من ${new Date(d.createdAt).toLocaleDateString('ar-EG-u-nu-latn', { day: 'numeric', month: 'long' })} · إجمالي ${money(d.amount)}${d.paid ? ' · دفع ' + money(d.paid) : ''}${d.note ? ' · ' + esc(d.note) : ''}</span></div>
+        <span class="line-total">${money(d.remaining)}</span>
+        <div class="field" style="max-width:140px"><input data-f="debtPay:${esc(d.id)}" inputmode="decimal" placeholder="${d.remaining}"></div>
+        <button class="btn small" data-a="debt-pay:${esc(d.id)}">سدّد</button>
+    </div>`).join('');
+    return `<div class="figures day">
+        <div class="figure"><span class="k">إجمالي اللي على الناس</span><span class="v big teal">${money(S.debts.totalOpen)}</span><span class="n">${S.debts.debts.length} حساب مفتوح</span></div>
+    </div>
+    <div class="block"><p class="block-label">الديون</p>${rows || '<p class="empty">مفيش ديون مفتوحة.</p>'}</div>
+    <p class="muted">اكتب المبلغ اللي دفعوه (أو سيبه فاضي لسداد الباقي كله) واضغط «سدّد». السداد بيتحسب نقدية في الشفت الحالي.</p>`;
 }
 
 function settingsView() {
@@ -612,6 +652,7 @@ function render() {
     else if (S.view.name === 'day' && owner) body = dayView();
     else if (S.view.name === 'week' && owner) body = reportView('week');
     else if (S.view.name === 'month' && owner) body = reportView('month');
+    else if (S.view.name === 'debts' && owner) body = debtsView();
     else if (S.view.name === 'audit' && owner) body = auditView();
     else if (S.view.name === 'settings' && owner) body = settingsView();
     else body = boardView();
@@ -671,6 +712,7 @@ const actions = {
         if (id === 'week' || id === 'month') loadReport(id, S.anchor[id] || '');
         if (id === 'day') loadDay();
         if (id === 'audit') loadAudit();
+        if (id === 'debts') loadDebts();
         if (id === 'settings') loadBackups();
     },
     async 'report-step'(kind, step) {
@@ -753,6 +795,17 @@ const actions = {
     close() { S.form.closeValue = ''; S.view = { name: 'close', device: S.view.device }; render(); },
     'close-at'(n) { S.form.closeValue = ''; S.view = { name: 'close', device: Number(n) }; render(); },
     setclose(v) { S.form.closeValue = String(v); render(); },
+    async 'debt-pay'(id) {
+        const raw = String(S.form['debtPay:' + id] || '').trim();
+        try {
+            const res = await api(`/api/debts/${id}/pay`, 'POST', { amount: raw === '' ? undefined : raw.replace(',', '.') });
+            S.form['debtPay:' + id] = '';
+            await loadDebts();
+            await refresh();
+            toast(res.settled ? 'اتسدد الدين بالكامل' : `اتسدد · فاضل ${money(res.remaining)}`);
+        } catch (error) { toast(error.message); }
+    },
+    'set-pay'(mode) { S.form.payMode = mode === 'credit' ? 'credit' : 'cash'; render(); },
     async add(pid) {
         const s = S.data.active.find((x) => x.device === S.view.device);
         if (!s) return;
@@ -779,11 +832,21 @@ const actions = {
         const raw = S.form.closeValue;
         const value = raw === '' ? s.computed : Number(String(raw).replace(',', '.'));
         try {
-            const res = await api(`/api/sessions/${s.id}/close`, 'POST', { taken: value });
+            const res = await api(`/api/sessions/${s.id}/close`, 'POST', {
+                taken: value,
+                payment: S.form.payMode,
+                debtName: S.form.debtName,
+                debtPhone: S.form.debtPhone,
+                debtNote: S.form.debtNote,
+            });
             S.view = { name: 'board' };
             S.form.closeValue = '';
+            S.form.payMode = 'cash';
+            S.form.debtName = '';
+            S.form.debtPhone = '';
+            S.form.debtNote = '';
             await refresh();
-            toast(`اتقفل الحساب على ${money(res.taken + res.orders)}`);
+            toast(res.credit ? `اتسجل دين على ${S.form.debtName || 'العميل'} بـ ${money(res.taken + res.orders)}` : `اتقفل الحساب على ${money(res.taken + res.orders)}`);
         } catch (error) { toast(error.message); }
     },
     'sale-add'(pid) { S.cart[pid] = (S.cart[pid] || 0) + 1; render(); },
@@ -797,8 +860,18 @@ const actions = {
         const lines = Object.entries(S.cart).map(([productId, qty]) => ({ productId, qty }));
         if (!lines.length) return;
         try {
-            const res = await api('/api/sales', 'POST', { lines });
+            const res = await api('/api/sales', 'POST', {
+                lines,
+                payment: S.form.payMode,
+                debtName: S.form.debtName,
+                debtPhone: S.form.debtPhone,
+                debtNote: S.form.debtNote,
+            });
             S.cart = {};
+            S.form.payMode = 'cash';
+            S.form.debtName = '';
+            S.form.debtPhone = '';
+            S.form.debtNote = '';
             await refresh();
             toast(`اتسجل بيع بـ ${money(res.total)}`);
         } catch (error) { toast(error.message); }
