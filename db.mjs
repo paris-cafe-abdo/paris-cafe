@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   device INTEGER NOT NULL,
   started_at BIGINT NOT NULL,
   rate DOUBLE PRECISION NOT NULL,
+  planned_seconds INTEGER,
   customer TEXT NOT NULL DEFAULT '',
   opened_by TEXT,
   closed_at BIGINT,
@@ -63,6 +64,7 @@ export async function initDb({ databaseUrl, sqlitePath }) {
         const { default: pg } = await import('pg');
         pool = new pg.Pool({ connectionString: databaseUrl, max: 4, ssl: databaseUrl.includes('sslmode=require') || process.env.PGSSL === '1' ? { rejectUnauthorized: false } : undefined });
         await pool.query(SCHEMA(true));
+        await pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS planned_seconds INTEGER');
         return { mode };
     }
     mode = 'sqlite';
@@ -72,6 +74,7 @@ export async function initDb({ databaseUrl, sqlitePath }) {
     sqlite = new DatabaseSync(sqlitePath);
     sqlite.exec('PRAGMA journal_mode = WAL');
     sqlite.exec(SCHEMA(false));
+    try { sqlite.exec('ALTER TABLE sessions ADD COLUMN planned_seconds INTEGER'); } catch { /* already there */ }
     return { mode };
 }
 

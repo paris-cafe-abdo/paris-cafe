@@ -143,12 +143,30 @@ function playAmount(rate, seconds, rounding) {
 const sessionOrders = (sessionId) => many('SELECT id, product_id, name, price, qty FROM session_orders WHERE session_id = ? ORDER BY seq', [sessionId]);
 const ordersTotal = (lines) => r2(lines.reduce((sum, l) => sum + Number(l.price) * Number(l.qty), 0));
 
-async function activeSessions() {
+function sessionClock(row, now) {
+    const elapsed = Math.max(0, Math.floor((now - Number(row.started_at)) / 1000));
+    const planned = row.planned_seconds === null || row.planned_seconds === undefined ? null : Number(row.planned_seconds);
+    const billed = planned === null ? elapsed : Math.min(elapsed, planned);
+    return { elapsed, planned, billed, done: planned !== null && elapsed >= planned };
+}
+
+async function activeSessions(now = Date.now()) {
     const rows = await many('SELECT * FROM sessions WHERE closed_at IS NULL ORDER BY device');
     const out = [];
     for (const row of rows) {
         const orders = await sessionOrders(row.id);
-        out.push({ id: row.id, device: Number(row.device), startedAt: Number(row.started_at), rate: Number(row.rate), customer: row.customer, orders, ordersTotal: ordersTotal(orders) });
+        const clockInfo = sessionClock(row, now);
+        out.push({
+            id: row.id,
+            device: Number(row.device),
+            startedAt: Number(row.started_at),
+            rate: Number(row.rate),
+            customer: row.customer,
+            plannedSeconds: clockInfo.planned,
+            done: clockInfo.done,
+            orders,
+            ordersTotal: ordersTotal(orders),
+        });
     }
     return out;
 }
@@ -286,7 +304,11 @@ const server = createServer(async (req, res) => {
                 now,
                 me: { name: me.name, role: me.role },
                 settings,
-                active: active.map((s) => ({ ...s, seconds: Math.max(0, Math.floor((now - s.startedAt) / 1000)), computed: playAmount(s.rate, Math.max(0, Math.floor((now - s.startedAt) / 1000)), settings.rounding) })),
+                active: active.map((s) => {
+                    const elapsed = Math.max(0, Math.floor((now - s.startedAt) / 1000));
+                    const billed = s.plannedSeconds === null ? elapsed : Math.min(elapsed, s.plannedSeconds);
+                    return { ...s, elapsed, seconds: billed, computed: playAmount(s.rate, billed, settings.rounding) };
+                }),
                 day: me.role === 'owner' ? await dayReport(dateKey(now)) : null,
             };
             if (me.role === 'owner') {
@@ -383,23 +405,44 @@ const monthReport = (key) => {
         }
 
         if (path === '/api/sessions' && req.method === 'POST') {
-            const { device, customer } = await readBody(req);
+            const { device, customer, minutes } = await readBody(req);
             const n = Number(device);
             const settings = await getSettings();
             if (!Number.isInteger(n) || n < 1 || n > settings.devices.length) return json(res, 400, { error: 'رقم الجهاز غلط' });
             const open = await one('SELECT id FROM sessions WHERE device = ? AND closed_at IS NULL', [n]);
             if (open) return json(res, 409, { error: 'الجهاز ده شغال بالفعل' });
+            let planned = null;
+            if (minutes !== undefined && minutes !== null && String(minutes).trim() !== '') {
+                const mins = Number(minutes);
+                if (!Number.isFinite(mins) || mins < 1 || mins > 1440) return json(res, 400, { error: 'المدة لازم تكون بين دقيقة و1440 دقيقة' });
+                planned = Math.round(mins * 60);
+            }
             const id = randomUUID();
-            await run('INSERT INTO sessions (id, device, started_at, rate, customer, opened_by) VALUES (?,?,?,?,?,?)', [id, n, Date.now(), settings.hourly, String(customer || ''), me.name]);
-            return json(res, 200, { id });
+            await run('INSERT INTO sessions (id, device, started_at, rate, customer, opened_by, planned_seconds) VALUES (?,?,?,?,?,?,?)', [id, n, Date.now(), settings.hourly, String(customer || ''), me.name, planned]);
+            return json(res, 200, { id, plannedSeconds: planned });
         }
 
         const sessionMatch = path.match(/^\/api\/sessions\/([\w-]+)$/);
         if (sessionMatch && req.method === 'PATCH') {
-            const { customer } = await readBody(req);
-            const row = await one('SELECT id FROM sessions WHERE id = ? AND closed_at IS NULL', [sessionMatch[1]]);
+            const body = await readBody(req);
+            const row = await one('SELECT * FROM sessions WHERE id = ? AND closed_at IS NULL', [sessionMatch[1]]);
             if (!row) return json(res, 404, { error: 'الجلسة مش موجودة' });
-            await run('UPDATE sessions SET customer = ? WHERE id = ?', [String(customer || ''), row.id]);
+            if (body.customer !== undefined) await run('UPDATE sessions SET customer = ? WHERE id = ?', [String(body.customer || ''), row.id]);
+            if (body.extendMinutes !== undefined) {
+                const mins = Number(body.extendMinutes);
+                if (!Number.isFinite(mins) || mins <= 0 || mins > 1440) return json(res, 400, { error: 'المدة غلط' });
+                const current = row.planned_seconds === null || row.planned_seconds === undefined ? null : Number(row.planned_seconds);
+                const base = current === null ? Math.max(1, Math.floor((Date.now() - Number(row.started_at)) / 60000)) : current / 60;
+                await run('UPDATE sessions SET planned_seconds = ? WHERE id = ?', [Math.round((base + mins) * 60), row.id]);
+            }
+            if (body.planned !== undefined) {
+                if (body.planned === null || String(body.planned).trim() === '') await run('UPDATE sessions SET planned_seconds = NULL WHERE id = ?', [row.id]);
+                else {
+                    const mins = Number(body.planned);
+                    if (!Number.isFinite(mins) || mins < 1 || mins > 1440) return json(res, 400, { error: 'المدة غلط' });
+                    await run('UPDATE sessions SET planned_seconds = ? WHERE id = ?', [Math.round(mins * 60), row.id]);
+                }
+            }
             return json(res, 200, { ok: true });
         }
 
@@ -429,7 +472,8 @@ const monthReport = (key) => {
             if (!session) return json(res, 404, { error: 'الجلسة مش موجودة' });
             const settings = await getSettings();
             const now = Date.now();
-            const seconds = Math.max(0, Math.floor((now - Number(session.started_at)) / 1000));
+            const clockInfo = sessionClock(session, now);
+            const seconds = clockInfo.billed;
             const computed = playAmount(Number(session.rate), seconds, settings.rounding);
             const value = taken === undefined || taken === null || taken === '' ? computed : Number(taken);
             if (!Number.isFinite(value) || value < 0) return json(res, 400, { error: 'المبلغ غلط' });

@@ -11,7 +11,7 @@ const S = {
     cart: {},
     flash: '',
     error: '',
-    form: { loginName: '', loginPin: '', newName: '', newPin: '', closeValue: '', customer: '', restore: '', setupName: '', setupPin: '', setupPin2: '' },
+    form: { loginName: '', loginPin: '', newName: '', newPin: '', closeValue: '', customer: '', restore: '', setupName: '', setupPin: '', setupPin2: '', startMinutes: '' },
     setup: null,
     products: null,
     report: { week: null, month: null },
@@ -176,18 +176,43 @@ function boardView() {
             return `<div class="card">
                 <div class="card-top"><span class="name">${esc(name)}</span><span class="pill">فاضي</span></div>
                 <p class="muted">جاهز لعميل جديد</p>
-                <button class="btn primary" data-a="start:${n}">ابدأ جلسة</button>
+                <button class="btn primary" data-a="startopts:${n}">ابدأ جلسة</button>
             </div>`;
         }
-        return `<div class="card busy">
-            <div class="card-top"><span class="name">${esc(name)}</span><span class="pill busy">شغال</span></div>
+        const left = s.plannedSeconds ? Math.max(0, s.plannedSeconds - s.seconds) : null;
+        return `<div class="card busy${s.done ? ' done' : ''}">
+            <div class="card-top"><span class="name">${esc(name)}</span><span class="pill busy">${s.done ? 'خلص الوقت' : 'شغال'}</span></div>
             <div class="timer">${duration(s.seconds)}</div>
-            <p class="muted">${esc(s.customer || 'بدأ ' + clock(s.startedAt))}${s.orders.length ? ` · ${s.orders.reduce((a, o) => a + o.qty, 0)} طلب` : ''}</p>
+            <p class="muted">${s.done ? 'الوقت المحدد خلص · ' + duration(s.plannedSeconds) : esc(s.customer || 'بدأ ' + clock(s.startedAt))}${s.orders.length ? ` · ${s.orders.reduce((a, o) => a + o.qty, 0)} طلب` : ''}${!s.done && left !== null ? ` · فاضل ${spoken(left)}` : ''}</p>
             <div class="money-line"><span>اللعب <b>${money(s.computed)}</b></span>${s.ordersTotal ? `<span>الطلبات <b>${money(s.ordersTotal)}</b></span>` : ''}</div>
             <button class="btn primary" data-a="open:${n}">الحساب والطلبات</button>
         </div>`;
     }).join('');
     return `${strip}<div class="grid">${cards}</div>`;
+}
+
+function startView() {
+    const n = S.view.device;
+    const rate = S.data.settings.hourly;
+    const name = S.data.settings.devices[n - 1] || 'جهاز ' + n;
+    return `<div class="panel">
+        <div class="panel-top">
+            <div><p class="kicker">جلسة جديدة</p><h3>${esc(name)}</h3></div>
+            <button class="btn ghost small" data-a="back">رجوع للأجهزة</button>
+        </div>
+        <div class="block">
+            <p class="block-label">مدة اللعب</p>
+            <div class="chips">
+                <button class="chip" data-a="start:${n}:0"><span>مفتوح</span><span class="price">لحد ما تقفل</span></button>
+                <button class="chip" data-a="start:${n}:30"><span>نص ساعة</span><span class="price">${money(rate / 2)}</span></button>
+                <button class="chip" data-a="start:${n}:60"><span>ساعة</span><span class="price">${money(rate)}</span></button>
+                <button class="chip" data-a="start:${n}:120"><span>ساعتين</span><span class="price">${money(rate * 2)}</span></button>
+            </div>
+            <div class="field"><label for="mn">مدة تانية بالدقايق</label><input id="mn" data-f="startMinutes" inputmode="numeric" value="${esc(S.form.startMinutes)}" placeholder="مثال: 45"></div>
+            <button class="btn primary" data-a="start-custom:${n}">ابدأ بالمدة دي</button>
+            <p class="muted">لو حددت مدة، الحساب بيقف عند آخر المدة والجهاز بيقول «خلص الوقت». تقدر تزوّد وقت في أي لحظة.</p>
+        </div>
+    </div>`;
 }
 
 function deviceView() {
@@ -212,9 +237,19 @@ function deviceView() {
             <button class="btn ghost small" data-a="back">رجوع للأجهزة</button>
         </div>
         <div class="figures">
-            <div class="figure"><span class="k">الوقت</span><span class="v big">${duration(s.seconds)}</span><span class="n">${spoken(s.seconds)}</span></div>
+            <div class="figure"><span class="k">الوقت</span><span class="v big">${duration(s.seconds)}</span><span class="n">${spoken(s.seconds)}${s.plannedSeconds ? ' · المدة المحددة ' + spoken(s.plannedSeconds) : ''}</span></div>
             <div class="figure"><span class="k">وقت اللعب</span><span class="v">${money(s.computed)}</span><span class="n">بالساعة ${money(s.rate)} · بدأ ${clock(s.startedAt)}</span></div>
             <div class="figure"><span class="k">الطلبات</span><span class="v">${money(s.ordersTotal)}</span><span class="n">${s.orders.reduce((a, o) => a + o.qty, 0)} طلب</span></div>
+        </div>
+        <div class="block">
+            <p class="block-label">مدة الجلسة</p>
+            ${s.done ? '<p class="muted">الوقت المحدد خلص والحساب واقف. زوّد وقت لو العميل كمل.</p>' : (s.plannedSeconds ? `<p class="muted">فاضل ${spoken(Math.max(0, s.plannedSeconds - s.seconds))} من المدة المحددة.</p>` : '<p class="muted">الجلسة مفتوحة من غير مدة محددة.</p>')}
+            <div class="row-buttons">
+                <button class="btn small" data-a="extend:${s.id}:15">+١٥ دقيقة</button>
+                <button class="btn small" data-a="extend:${s.id}:30">+نص ساعة</button>
+                <button class="btn small" data-a="extend:${s.id}:60">+ساعة</button>
+                ${s.plannedSeconds ? `<button class="btn ghost small" data-a="open-ended:${s.id}">شيل المدة المحددة</button>` : ''}
+            </div>
         </div>
         <div class="block"><div class="field"><label for="cust">اسم العميل (اختياري)</label><input id="cust" data-f="customer" value="${esc(S.form.customer || '')}" placeholder="مثال: محمد"></div></div>
         <div class="block"><p class="block-label">طلبات الجلسة</p>${lines || '<p class="empty">مفيش طلبات على الجلسة دي.</p>'}</div>
@@ -419,7 +454,8 @@ function render() {
     }
     const owner = S.me.role === 'owner';
     let body = '';
-    if (S.view.name === 'device') body = deviceView();
+    if (S.view.name === 'start') body = startView();
+    else if (S.view.name === 'device') body = deviceView();
     else if (S.view.name === 'close') body = closeView();
     else if (S.view.name === 'sale') body = saleView();
     else if (S.view.name === 'day' && owner) body = dayView();
@@ -494,9 +530,33 @@ const actions = {
     },
     back() { S.view = { name: 'board' }; render(); },
     'back-device'() { S.view = { name: 'device', device: S.view.device }; S.form.closeValue = ''; render(); },
-    async start(n) {
+    startopts(n) { S.view = { name: 'start', device: Number(n) }; S.form.startMinutes = ''; render(); },
+    async 'start-custom'(n) {
+        const raw = String(S.form.startMinutes || '').trim();
+        const mins = Number(raw);
+        if (!raw || !Number.isFinite(mins) || mins < 1 || mins > 1440) { toast('اكتب مدة بالدقايق من 1 لـ1440'); return; }
+        await actions.start(n, mins);
+    },
+    async extend(sid, mins) {
         try {
-            const res = await api('/api/sessions', 'POST', { device: Number(n) });
+            await api(`/api/sessions/${sid}`, 'PATCH', { extendMinutes: Number(mins) });
+            await refresh();
+            toast(`اتزود ${mins} دقيقة`);
+        } catch (error) { toast(error.message); }
+    },
+    async 'open-ended'(sid) {
+        try {
+            await api(`/api/sessions/${sid}`, 'PATCH', { planned: null });
+            await refresh();
+            toast('الجلسة بقت مفتوحة');
+        } catch (error) { toast(error.message); }
+    },
+    async start(n, minutes) {
+        try {
+            const payload = { device: Number(n) };
+            const mins = Number(minutes);
+            if (Number.isFinite(mins) && mins > 0) payload.minutes = mins;
+            const res = await api('/api/sessions', 'POST', payload);
             S.view = { name: 'device', device: Number(n), sid: res.id };
             S.form.customer = '';
             await refresh();
@@ -667,7 +727,12 @@ document.addEventListener('focusout', async (event) => {
 setInterval(() => {
     if (S.data && (S.view.name === 'board' || S.view.name === 'device' || S.view.name === 'close')) {
         const now = Date.now();
-        S.data.active.forEach((s) => { s.seconds = Math.max(0, Math.floor((now - s.startedAt) / 1000)); });
+        S.data.active.forEach((s) => {
+            const elapsed = Math.max(0, Math.floor((now - s.startedAt) / 1000));
+            s.elapsed = elapsed;
+            s.seconds = s.plannedSeconds ? Math.min(elapsed, s.plannedSeconds) : elapsed;
+            s.done = !!s.plannedSeconds && elapsed >= s.plannedSeconds;
+        });
         S.data.active.forEach((s) => { s.computed = S.data.settings.rounding === 'half' ? r2(Math.ceil(s.seconds / 1800) * (s.rate / 2)) : S.data.settings.rounding === 'hour' ? r2(Math.ceil(s.seconds / 3600) * s.rate) : r2((s.rate * s.seconds) / 3600); });
         const active = document.activeElement;
         if (!active || (active.tagName !== 'INPUT' && active.tagName !== 'TEXTAREA')) render();
