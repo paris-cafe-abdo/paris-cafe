@@ -296,18 +296,18 @@ const server = createServer(async (req, res) => {
             return json(res, 200, body);
         }
 
-async function weekReport(key) {
-    const from = startOfWeek(key);
+async function rangeReport(from, to) {
     const byProduct = {};
     const byCategory = {};
+    const byDevice = {};
     const days = [];
     let total = 0;
     let play = 0;
     let sales = 0;
     let sessions = 0;
     let seconds = 0;
-    for (let i = 0; i < 7; i += 1) {
-        const day = await dayReport(dateKey(from + i * 86400000));
+    for (let cursor = from; cursor < to; cursor += 86400000) {
+        const day = await dayReport(dateKey(cursor));
         days.push({ date: day.date, total: day.total, play: day.play, sales: day.sales, sessions: day.sessions, seconds: day.seconds });
         total = r2(total + day.total);
         play = r2(play + day.play);
@@ -321,6 +321,13 @@ async function weekReport(key) {
             byProduct[row.name] = entry;
         }
         for (const row of day.byCategory) byCategory[row.name] = r2((byCategory[row.name] || 0) + row.money);
+        for (const row of day.byDevice) {
+            const entry = byDevice[row.device] || { device: row.device, sessions: 0, seconds: 0, play: 0 };
+            entry.sessions += row.sessions;
+            entry.seconds += row.seconds;
+            entry.play = r2(entry.play + row.play);
+            byDevice[row.device] = entry;
+        }
     }
     const catalogue = (await getSettings()).products;
     const rows = catalogue.map((item) => {
@@ -330,7 +337,7 @@ async function weekReport(key) {
     const extra = Object.values(byProduct).filter((row) => !catalogue.some((item) => item.name === row.name));
     return {
         start: dateKey(from),
-        end: dateKey(from + 6 * 86400000),
+        end: dateKey(to - 86400000),
         total,
         play,
         sales,
@@ -338,13 +345,36 @@ async function weekReport(key) {
         seconds,
         products: [...rows, ...extra],
         byCategory: Object.entries(byCategory).map(([name, money]) => ({ name, money })).sort((a, b) => b.money - a.money),
+        byDevice: Object.values(byDevice).sort((a, b) => a.device - b.device),
         days,
     };
 }
 
+const weekReport = (key) => {
+    const from = startOfWeek(key);
+    return rangeReport(from, from + 7 * 86400000);
+};
+
+const startOfMonth = (key) => {
+    const [y, m] = key.split('-').map(Number);
+    return new Date(y, m - 1, 1, 0, 0, 0, 0).getTime();
+};
+
+const monthReport = (key) => {
+    const from = startOfMonth(key);
+    const [y, m] = key.split('-').map(Number);
+    const to = new Date(y, m, 1, 0, 0, 0, 0).getTime();
+    return rangeReport(from, to);
+};
+
         if (path === '/api/week' && req.method === 'GET') {
             if (me.role !== 'owner') return json(res, 403, { error: 'للمالك بس' });
             return json(res, 200, await weekReport(url.searchParams.get('date') || dateKey(Date.now())));
+        }
+
+        if (path === '/api/month' && req.method === 'GET') {
+            if (me.role !== 'owner') return json(res, 403, { error: 'للمالك بس' });
+            return json(res, 200, await monthReport(url.searchParams.get('date') || dateKey(Date.now())));
         }
 
         if (path === '/api/day' && req.method === 'GET') {
