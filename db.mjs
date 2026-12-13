@@ -50,6 +50,18 @@ CREATE TABLE IF NOT EXISTS sales (
   total DOUBLE PRECISION NOT NULL,
   sold_by TEXT
 );
+CREATE TABLE IF NOT EXISTS shifts (
+  id TEXT PRIMARY KEY,
+  seq ${pg ? 'BIGSERIAL' : 'INTEGER'},
+  opened_at BIGINT NOT NULL,
+  opened_by TEXT,
+  opening_cash DOUBLE PRECISION,
+  closed_at BIGINT,
+  closed_by TEXT,
+  handed DOUBLE PRECISION,
+  expected DOUBLE PRECISION,
+  note TEXT
+);
 CREATE TABLE IF NOT EXISTS audit (
   id TEXT PRIMARY KEY,
   seq ${pg ? 'BIGSERIAL' : 'INTEGER'},
@@ -82,6 +94,8 @@ export async function initDb({ databaseUrl, sqlitePath }) {
         pool = new pg.Pool({ connectionString: databaseUrl, max: 4, ssl: databaseUrl.includes('sslmode=require') || process.env.PGSSL === '1' ? { rejectUnauthorized: false } : undefined });
         await pool.query(SCHEMA(true));
         await pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS planned_seconds INTEGER');
+        await pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS shift_id TEXT');
+        await pool.query('ALTER TABLE sales ADD COLUMN IF NOT EXISTS shift_id TEXT');
         return { mode };
     }
     mode = 'sqlite';
@@ -92,6 +106,8 @@ export async function initDb({ databaseUrl, sqlitePath }) {
     sqlite.exec('PRAGMA journal_mode = WAL');
     sqlite.exec(SCHEMA(false));
     try { sqlite.exec('ALTER TABLE sessions ADD COLUMN planned_seconds INTEGER'); } catch { /* already there */ }
+    try { sqlite.exec('ALTER TABLE sessions ADD COLUMN shift_id TEXT'); } catch { /* already there */ }
+    try { sqlite.exec('ALTER TABLE sales ADD COLUMN shift_id TEXT'); } catch { /* already there */ }
     return { mode };
 }
 

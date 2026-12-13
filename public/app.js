@@ -11,7 +11,7 @@ const S = {
     cart: {},
     flash: '',
     error: '',
-    form: { loginName: '', loginPin: '', newName: '', newPin: '', closeValue: '', customer: '', restore: '', setupName: '', setupPin: '', setupPin2: '', startMinutes: '' },
+    form: { loginName: '', loginPin: '', newName: '', newPin: '', closeValue: '', customer: '', restore: '', setupName: '', setupPin: '', setupPin2: '', startMinutes: '', openingCash: '', handed: '', shiftNote: '' },
     setup: null,
     products: null,
     report: { week: null, month: null },
@@ -234,6 +234,9 @@ function boardView() {
         <div><span class="k">قيمة الجلسات المفتوحة</span><span class="v">${money(openValue)}</span></div>
         ${owner ? `<div><span class="k">تحصيل النهارده</span><span class="v teal">${money(S.data.day.total)}</span></div>` : ''}
     </div>`;
+    const shiftBar = S.data.shift
+        ? `<div class="block"><div class="line"><div class="line-main"><span class="line-name">شفت مفتوح · ${esc(S.data.shift.openedBy)}</span><span class="line-note">من ${clock(S.data.shift.openedAt)} · تحصيل الشفت ${money(S.data.shift.totals.expected)} (لعب ${money(S.data.shift.totals.play)} + مشروبات ${money(S.data.shift.totals.drinks)})</span></div><button class="btn small" data-a="shift-close">اقفل الشفت</button></div></div>`
+        : `<div class="block"><div class="line"><div class="line-main"><span class="line-name">مفيش شفت مفتوح</span><span class="line-note">افتح شفت عشان الحساب يتفصل باسمك</span></div><button class="btn small" data-a="shift-open">افتح شفت</button></div></div>`;
     const cards = settings.devices.map((name, index) => {
         const n = index + 1;
         const s = byDevice[n];
@@ -253,7 +256,39 @@ function boardView() {
             <button class="btn primary" data-a="open:${n}">الحساب والطلبات</button>
         </div>`;
     }).join('');
-    return `${strip}<div class="grid">${cards}</div>`;
+    return `${strip}${shiftBar}<div class="grid">${cards}</div>`;
+}
+
+function shiftOpenView() {
+    return `<div class="panel">
+        <div class="panel-top"><div><p class="kicker">شفت جديد</p><h3>افتح شفت</h3></div><button class="btn ghost small" data-a="back">رجوع</button></div>
+        <div class="block">
+            <div class="field"><label for="oc">نقدية بداية الشفت (اختياري)</label><input id="oc" data-f="openingCash" inputmode="decimal" value="${esc(S.form.openingCash || '')}" placeholder="0"></div>
+            <button class="btn primary" data-a="shift-open-confirm">افتح الشفت</button>
+            <p class="muted">كل جلسة وكل بيع من دلوقتي هيتحسبوا على الشفت ده.</p>
+        </div>
+    </div>`;
+}
+
+function shiftCloseView() {
+    const shift = S.data.shift;
+    if (!shift) { S.view = { name: 'board' }; return boardView(); }
+    const expected = shift.totals.expected;
+    const value = S.form.handed === '' ? expected : Number(String(S.form.handed).replace(',', '.'));
+    const diff = Number.isFinite(value) ? r2(value - expected) : null;
+    return `<div class="panel">
+        <div class="panel-top"><div><p class="kicker">قفل شفت</p><h3>${esc(shift.openedBy)}</h3></div><button class="btn ghost small" data-a="back">رجوع</button></div>
+        <div class="figures">
+            <div class="figure"><span class="k">المتوقع في الدرج</span><span class="v big">${money(expected)}</span><span class="n">لعب ${money(shift.totals.play)} · مشروبات ${money(shift.totals.drinks)}</span></div>
+            <div class="figure"><span class="k">وقت الشفت</span><span class="v">${clock(shift.openedAt)}</span><span class="n">${shift.totals.sessions} جلسة مقفولة</span></div>
+        </div>
+        <div class="block">
+            <div class="field"><label for="hd">اللي بيتسلم (ج.م)</label><input id="hd" data-f="handed" inputmode="decimal" value="${esc(S.form.handed === '' ? String(expected) : S.form.handed)}"></div>
+            ${diff !== null ? `<p class="muted">${diff === 0 ? 'مطابق للمتوقع' : diff < 0 ? 'ناقص ' + money(Math.abs(diff)) : 'زيادة ' + money(diff)}</p>` : ''}
+            <div class="field"><label for="nt">ملاحظة (اختياري)</label><input id="nt" data-f="shiftNote" value="${esc(S.form.shiftNote || '')}"></div>
+            <button class="btn primary" data-a="shift-close-confirm" ${diff === null ? 'disabled' : ''}>اقفل الشفت وسلّم</button>
+        </div>
+    </div>`;
 }
 
 function startView() {
@@ -403,6 +438,10 @@ function dayView() {
         <div class="figure"><span class="k">جلسات مفتوحة دلوقتي</span><span class="v">${money(r2(S.data.active.reduce((a, s) => a + s.computed + s.ordersTotal, 0)))}</span><span class="n">${S.data.active.length} جهاز لسه بيحسب</span></div>
     </div>
     ${day.discount ? `<p class="muted">${day.discount < 0 ? 'خصم ' + money(Math.abs(day.discount)) : 'زيادة ' + money(day.discount)} على إجمالي الجلسات النهارده.</p>` : ''}
+    <div class="block"><p class="block-label">الشفتات</p>${(day.shifts || []).map((sh) => `<div class="line">
+        <div class="line-main"><span class="line-name">${esc(sh.openedBy)}</span><span class="line-note">${clock(sh.openedAt)}${sh.closedAt ? ' → ' + clock(sh.closedAt) : ' · لسه مفتوح'} · لعب ${money(sh.play)} · مشروبات ${money(sh.drinks)}${sh.handed !== null ? ' · اتسلم ' + money(sh.handed) + (sh.difference ? ' (فرق ' + money(sh.difference) + ')' : '') : ''}</span></div>
+        <span class="line-total">${money(sh.expected)}</span>
+    </div>`).join('') || '<p class="empty">مفيش شفتات مسجلة النهارده.</p>'}</div>
     <div class="block"><p class="block-label">كل جهاز</p>${devices || '<p class="empty">مفيش جلسات مقفولة النهارده لسه.</p>'}</div>
     <div class="block"><p class="block-label">المبيعات حسب النوع</p>${cats || '<p class="empty">مفيش مبيعات مسجلة النهارده.</p>'}</div>
     <div class="block"><p class="block-label">الأكثر بيعًا</p>${prods || '<p class="empty">مفيش طلبات مسجلة النهارده.</p>'}</div>
@@ -448,6 +487,7 @@ function reportView(kind) {
     <div class="bar">
         <div class="role"><button class="btn ghost small" data-a="report-step:${kind}:-1">${isMonth ? 'الشهر اللي فات' : 'الأسبوع اللي فات'}</button><button class="btn ghost small" data-a="report-step:${kind}:1">${isMonth ? 'الشهر الجاي' : 'الأسبوع الجاي'}</button><button class="btn ghost small" data-a="report-step:${kind}:0">${isMonth ? 'الشهر ده' : 'الأسبوع ده'}</button></div>
     </div>
+    <div class="block"><p class="block-label">الشفتات (${report.shiftsSummary ? report.shiftsSummary.count : 0})</p>${report.shiftsSummary ? `<div class="line"><div class="line-main"><span class="line-name">المتوقع من الشفتات</span><span class="line-note">اتسلم ${money(report.shiftsSummary.handed)}${report.shiftsSummary.difference ? ' · فرق ' + money(report.shiftsSummary.difference) : ''}</span></div><span class="line-total">${money(report.shiftsSummary.expected)}</span></div>` : '<p class="empty">مفيش شفتات.</p>'}</div>
     <div class="block"><p class="block-label">اللعب على كل جهاز</p>${devices || '<p class="empty">مفيش جلسات في الفترة دي.</p>'}</div>
     <div class="block"><p class="block-label">كل صنف</p>${rows || '<p class="empty">مفيش منتجات متسجلة.</p>'}</div>
     <div class="block"><p class="block-label">المبيعات حسب النوع</p>${cats || '<p class="empty">مفيش مبيعات في الفترة دي.</p>'}</div>
@@ -554,7 +594,9 @@ function render() {
     }
     const owner = S.me.role === 'owner';
     let body = '';
-    if (S.view.name === 'start') body = startView();
+    if (S.view.name === 'shift-open') body = shiftOpenView();
+    else if (S.view.name === 'shift-close') body = shiftCloseView();
+    else if (S.view.name === 'start') body = startView();
     else if (S.view.name === 'device') body = deviceView();
     else if (S.view.name === 'close') body = closeView();
     else if (S.view.name === 'sale') body = saleView();
@@ -637,6 +679,24 @@ const actions = {
         try { await api('/api/backup', 'POST'); await loadBackups(); toast('اتعملت نسخة جديدة'); } catch (error) { toast(error.message); }
     },
     'back-device'() { S.view = { name: 'device', device: S.view.device }; S.form.closeValue = ''; render(); },
+    'shift-open'() { S.form.openingCash = ''; S.view = { name: 'shift-open' }; render(); },
+    async 'shift-open-confirm'() {
+        try {
+            await api('/api/shifts', 'POST', { openingCash: String(S.form.openingCash || '').replace(',', '.') });
+            S.view = { name: 'board' };
+            await refresh();
+            toast('اتفتح الشفت');
+        } catch (error) { toast(error.message); }
+    },
+    'shift-close'() { S.form.handed = ''; S.form.shiftNote = ''; S.view = { name: 'shift-close' }; render(); },
+    async 'shift-close-confirm'() {
+        try {
+            const res = await api(`/api/shifts/${S.data.shift.id}/close`, 'POST', { handed: String(S.form.handed === '' ? S.data.shift.totals.expected : S.form.handed).replace(',', '.'), note: S.form.shiftNote });
+            S.view = { name: 'board' };
+            await refresh();
+            toast(`اتقفل الشفت · متوقع ${money(res.expected)} · اتسلم ${money(res.handed)} · فرق ${money(res.difference)}`);
+        } catch (error) { toast(error.message); }
+    },
     startopts(n) { S.view = { name: 'start', device: Number(n) }; S.form.startMinutes = ''; render(); },
     async 'start-custom'(n) {
         const raw = String(S.form.startMinutes || '').trim();

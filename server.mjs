@@ -223,8 +223,26 @@ async function dayReport(key) {
         receipts.push({ id: sale.id, kind: 'sale', at: Number(sale.at), device: null, customer: '', seconds: 0, computed: Number(sale.total), taken: Number(sale.total), orders: lines, total: Number(sale.total), by: sale.sold_by });
     }
     receipts.sort((a, b) => a.at - b.at);
+    const shiftRows = await many('SELECT * FROM shifts WHERE opened_at >= ? AND opened_at < ? ORDER BY opened_at', [from, to]);
+    const shifts = [];
+    for (const row of shiftRows) {
+        const totals = await shiftTotals(row.id);
+        shifts.push({
+            id: row.id,
+            openedAt: Number(row.opened_at),
+            openedBy: row.opened_by,
+            closedAt: row.closed_at === null ? null : Number(row.closed_at),
+            closedBy: row.closed_by,
+            play: totals.play,
+            drinks: totals.drinks,
+            expected: row.closed_at === null ? totals.expected : Number(row.expected) || 0,
+            handed: row.handed === null ? null : Number(row.handed),
+            difference: row.handed === null ? null : r2(Number(row.handed) - (Number(row.expected) || 0)),
+        });
+    }
     return {
         date: key,
+        shifts,
         total: r2(play + orderSales),
         play: r2(play),
         sales: r2(orderSales),
@@ -251,6 +269,42 @@ if (Number(accountCount.n) === 0) {
         await run('INSERT INTO accounts (id, name, pin_salt, pin_hash, pin_enc, role, active, created_at) VALUES (?,?,?,?,?,?,?,?)', [randomUUID(), name, salt, hash, sealPin(pin), 'staff', 1, Date.now()]);
     }
     if (SEED_STAFF) console.log('seeded staff accounts');
+}
+
+async function openShift() {
+    return one('SELECT * FROM shifts WHERE closed_at IS NULL ORDER BY opened_at DESC LIMIT 1');
+}
+
+async function shiftTotals(shiftId) {
+    const sessions = await many('SELECT taken, computed, seconds FROM sessions WHERE shift_id = ? AND closed_at IS NOT NULL', [shiftId]);
+    const orders = await many('SELECT o.price, o.qty FROM session_orders o JOIN sessions s ON s.id = o.session_id WHERE s.shift_id = ? AND s.closed_at IS NOT NULL', [shiftId]);
+    const sales = await many('SELECT total FROM sales WHERE shift_id = ?', [shiftId]);
+    const play = r2(sessions.reduce((sum, row) => sum + (Number(row.taken) || 0), 0));
+    const drinks = r2(orders.reduce((sum, row) => sum + Number(row.price) * Number(row.qty), 0) + sales.reduce((sum, row) => sum + (Number(row.total) || 0), 0));
+    return { play, drinks, expected: r2(play + drinks), sessions: sessions.length, seconds: sessions.reduce((sum, row) => sum + (Number(row.seconds) || 0), 0) };
+}
+
+async function shiftsInRange(from, to) {
+    const rows = await many('SELECT * FROM shifts WHERE opened_at >= ? AND opened_at < ? ORDER BY opened_at', [from, to]);
+    const out = [];
+    for (const row of rows) {
+        const totals = row.closed_at === null ? await shiftTotals(row.id) : { play: 0, drinks: 0, expected: Number(row.expected) || 0 };
+        out.push({
+            id: row.id,
+            openedAt: Number(row.opened_at),
+            openedBy: row.opened_by,
+            closedAt: row.closed_at === null ? null : Number(row.closed_at),
+            closedBy: row.closed_by,
+            openingCash: Number(row.opening_cash) || 0,
+            expected: row.closed_at === null ? totals.expected : Number(row.expected) || 0,
+            play: totals.play,
+            drinks: totals.drinks,
+            handed: row.handed === null ? null : Number(row.handed),
+            difference: row.handed === null ? null : r2(Number(row.handed) - (Number(row.expected) || 0)),
+            note: row.note || '',
+        });
+    }
+    return out;
 }
 
 async function daySummary(key) {
@@ -358,6 +412,8 @@ const server = createServer(async (req, res) => {
                 }),
                 day: me.role === 'owner' ? await daySummary(dateKey(now)) : null,
             };
+            const shift = await openShift();
+            body.shift = shift ? { id: shift.id, openedAt: Number(shift.opened_at), openedBy: shift.opened_by, openingCash: Number(shift.opening_cash) || 0, totals: await shiftTotals(shift.id) } : null;
             if (me.role === 'owner') {
                 const rows = await many('SELECT id, name, role, active, pin_enc FROM accounts ORDER BY created_at');
                 body.accounts = rows.map((a) => ({ id: a.id, name: a.name, role: a.role, active: Number(a.active), pin: a.role === 'owner' ? null : openPin(a.pin_enc) }));
@@ -398,6 +454,7 @@ async function rangeReport(from, to) {
             byDevice[row.device] = entry;
         }
     }
+    const shiftRows = await shiftsInRange(from, to);
     const catalogue = (await getSettings()).products;
     const rows = catalogue.map((item) => {
         const entry = byProduct[item.name] || { qty: 0, money: 0 };
@@ -415,6 +472,13 @@ async function rangeReport(from, to) {
         products: [...rows, ...extra],
         byCategory: Object.entries(byCategory).map(([name, money]) => ({ name, money })).sort((a, b) => b.money - a.money),
         byDevice: Object.values(byDevice).sort((a, b) => a.device - b.device),
+        shifts: shiftRows,
+        shiftsSummary: {
+            count: shiftRows.length,
+            expected: r2(shiftRows.reduce((sum, row) => sum + row.expected, 0)),
+            handed: r2(shiftRows.reduce((sum, row) => sum + (row.handed === null ? 0 : row.handed), 0)),
+            difference: r2(shiftRows.reduce((sum, row) => sum + (row.difference === null ? 0 : row.difference), 0)),
+        },
         days,
     };
 }
@@ -435,6 +499,30 @@ const monthReport = (key) => {
     const to = new Date(y, m, 1, 0, 0, 0, 0).getTime();
     return rangeReport(from, to);
 };
+
+        if (path === '/api/shifts' && req.method === 'POST') {
+            const body = await readBody(req);
+            if (await openShift()) return json(res, 409, { error: 'في شفت مفتوح بالفعل' });
+            const cash = body.openingCash === undefined || String(body.openingCash).trim() === '' ? 0 : Number(body.openingCash);
+            if (!Number.isFinite(cash) || cash < 0) return json(res, 400, { error: 'النقدية غلط' });
+            const id = randomUUID();
+            await run('INSERT INTO shifts (id, opened_at, opened_by, opening_cash) VALUES (?,?,?,?)', [id, Date.now(), me.name, r2(cash)]);
+            await logAudit(me, 'shift.open', `فتح شفت · نقدية ${r2(cash)}`);
+            return json(res, 200, { id });
+        }
+
+        const shiftClose = path.match(/^\/api\/shifts\/([\w-]+)\/close$/);
+        if (shiftClose && req.method === 'POST') {
+            const body = await readBody(req);
+            const row = await one('SELECT * FROM shifts WHERE id = ? AND closed_at IS NULL', [shiftClose[1]]);
+            if (!row) return json(res, 404, { error: 'الشفت مش موجود' });
+            const totals = await shiftTotals(row.id);
+            const handed = body.handed === undefined || String(body.handed).trim() === '' ? totals.expected : Number(body.handed);
+            if (!Number.isFinite(handed) || handed < 0) return json(res, 400, { error: 'المبلغ غلط' });
+            await run('UPDATE shifts SET closed_at = ?, closed_by = ?, handed = ?, expected = ?, note = ? WHERE id = ?', [Date.now(), me.name, r2(handed), totals.expected, String(body.note || ''), row.id]);
+            await logAudit(me, 'shift.close', `قفل شفت ${row.opened_by} · متوقع ${totals.expected} · اتسلم ${r2(handed)} · فرق ${r2(handed - totals.expected)}`);
+            return json(res, 200, { expected: totals.expected, handed: r2(handed), difference: r2(handed - totals.expected), play: totals.play, drinks: totals.drinks });
+        }
 
         if (path === '/api/audit' && req.method === 'GET') {
             if (me.role !== 'owner') return json(res, 403, { error: 'للمالك بس' });
@@ -494,7 +582,8 @@ const monthReport = (key) => {
                 planned = Math.round(mins * 60);
             }
             const id = randomUUID();
-            await run('INSERT INTO sessions (id, device, started_at, rate, customer, opened_by, planned_seconds) VALUES (?,?,?,?,?,?,?)', [id, n, Date.now(), settings.hourly, String(customer || ''), me.name, planned]);
+            const active = await openShift();
+            await run('INSERT INTO sessions (id, device, started_at, rate, customer, opened_by, planned_seconds, shift_id) VALUES (?,?,?,?,?,?,?,?)', [id, n, Date.now(), settings.hourly, String(customer || ''), me.name, planned, active ? active.id : null]);
             await logAudit(me, 'session.open', `جهاز ${n} · ${planned ? 'مدة ' + planned / 60 + ' دقيقة' : 'مفتوح'}`);
             return json(res, 200, { id, plannedSeconds: planned });
         }
@@ -575,7 +664,8 @@ const monthReport = (key) => {
             }
             const total = ordersTotal(clean);
             const id = randomUUID();
-            await run('INSERT INTO sales (id, at, lines, total, sold_by) VALUES (?,?,?,?,?)', [id, Date.now(), JSON.stringify(clean), total, me.name]);
+            const saleShift = await openShift();
+            await run('INSERT INTO sales (id, at, lines, total, sold_by, shift_id) VALUES (?,?,?,?,?,?)', [id, Date.now(), JSON.stringify(clean), total, me.name, saleShift ? saleShift.id : null]);
             await logAudit(me, 'sale', `بيع سريع ${total} ج.م · ${clean.reduce((sum, line) => sum + line.qty, 0)} صنف`);
             return json(res, 200, { id, total });
         }
