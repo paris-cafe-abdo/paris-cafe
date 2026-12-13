@@ -1,8 +1,9 @@
 // كافيه باريس — سيرفر الإدارة.
 // محليًا: SQLite بدون أي مكتبات. في الاستضافة: Postgres عبر DATABASE_URL.
 import { createServer } from 'node:http';
+import { gzipSync } from 'node:zlib';
 import { randomUUID, randomBytes, scryptSync, timingSafeEqual, createCipheriv, createDecipheriv, createHash } from 'node:crypto';
-import { existsSync, statSync, createReadStream } from 'node:fs';
+import { existsSync, statSync, createReadStream, readFileSync } from 'node:fs';
 import { join, normalize, extname } from 'node:path';
 import { initDb, one, many, run } from './db.mjs';
 
@@ -94,8 +95,16 @@ function checkPin(pin, salt, hash) {
 }
 
 const json = (res, status, body) => {
-    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' });
-    res.end(JSON.stringify(body));
+    const payload = Buffer.from(JSON.stringify(body));
+    const headers = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' };
+    if (payload.length > 1024 && String(res.req?.headers['accept-encoding'] || '').includes('gzip')) {
+        headers['content-encoding'] = 'gzip';
+        headers['vary'] = 'accept-encoding';
+        res.writeHead(status, headers);
+        return res.end(gzipSync(payload));
+    }
+    res.writeHead(status, headers);
+    return res.end(payload);
 };
 
 async function readBody(req) {
@@ -244,6 +253,43 @@ if (Number(accountCount.n) === 0) {
     if (SEED_STAFF) console.log('seeded staff accounts');
 }
 
+async function daySummary(key) {
+    const from = startOfDay(key);
+    const to = from + 24 * 3600 * 1000;
+    const sessions = await many('SELECT taken, computed, seconds FROM sessions WHERE closed_at >= ? AND closed_at < ?', [from, to]);
+    const sales = await many('SELECT total FROM sales WHERE at >= ? AND at < ?', [from, to]);
+    const orders = await many('SELECT o.price, o.qty FROM session_orders o JOIN sessions s ON s.id = o.session_id WHERE s.closed_at >= ? AND s.closed_at < ?', [from, to]);
+    const play = r2(sessions.reduce((sum, row) => sum + (Number(row.taken) || 0), 0));
+    const saleTotal = r2(sales.reduce((sum, row) => sum + (Number(row.total) || 0), 0));
+    const orderTotal = r2(orders.reduce((sum, row) => sum + Number(row.price) * Number(row.qty), 0));
+    return { date: key, total: r2(play + saleTotal + orderTotal), play, sales: r2(saleTotal + orderTotal), sessions: sessions.length, receipts: sessions.length + sales.length };
+}
+
+async function logAudit(me, action, detail) {
+    try {
+        await run('INSERT INTO audit (id, at, actor, role, action, detail) VALUES (?,?,?,?,?,?)', [randomUUID(), Date.now(), me ? me.name : 'النظام', me ? me.role : 'system', action, String(detail || '')]);
+    } catch (error) {
+        console.error('audit failed', error.message);
+    }
+}
+
+async function makeBackup(reason = 'تلقائي') {
+    const [accounts, settings, sessions, sessionOrders, sales] = await Promise.all([
+        many('SELECT * FROM accounts'),
+        many('SELECT * FROM settings'),
+        many('SELECT * FROM sessions'),
+        many('SELECT * FROM session_orders'),
+        many('SELECT * FROM sales'),
+    ]);
+    const payload = JSON.stringify({ at: Date.now(), reason, accounts, settings, sessions, session_orders: sessionOrders, sales });
+    const day = dateKey(Date.now());
+    const existing = await one('SELECT id FROM backups WHERE day = ?', [day]);
+    if (existing) await run('UPDATE backups SET at = ?, payload = ? WHERE id = ?', [Date.now(), payload, existing.id]);
+    else await run('INSERT INTO backups (id, at, day, payload) VALUES (?,?,?,?)', [randomUUID(), Date.now(), day, payload]);
+    await run('DELETE FROM backups WHERE id NOT IN (SELECT id FROM backups ORDER BY at DESC LIMIT 40)');
+    return { bytes: payload.length, day };
+}
+
 const server = createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const path = url.pathname;
@@ -272,6 +318,7 @@ const server = createServer(async (req, res) => {
             const { salt, hash } = hashPin(String(pin));
             await run('UPDATE accounts SET name = ?, pin_salt = ?, pin_hash = ? WHERE id = ?', [cleanName, salt, hash, owner.id]);
             await putSettings({ ownerName: cleanName });
+            await logAudit({ name: cleanName, role: 'owner' }, 'setup', 'أول تشغيل: المالك حدد رقمه السري');
             const token = randomBytes(24).toString('hex');
             await run('INSERT INTO tokens (token, account_id, expires_at) VALUES (?,?,?)', [token, owner.id, Date.now() + TOKEN_DAYS * 86400000]);
             return json(res, 200, { token, name: cleanName, role: 'owner' });
@@ -309,7 +356,7 @@ const server = createServer(async (req, res) => {
                     const billed = s.plannedSeconds === null ? elapsed : Math.min(elapsed, s.plannedSeconds);
                     return { ...s, elapsed, seconds: billed, computed: playAmount(s.rate, billed, settings.rounding) };
                 }),
-                day: me.role === 'owner' ? await dayReport(dateKey(now)) : null,
+                day: me.role === 'owner' ? await daySummary(dateKey(now)) : null,
             };
             if (me.role === 'owner') {
                 const rows = await many('SELECT id, name, role, active, pin_enc FROM accounts ORDER BY created_at');
@@ -389,6 +436,35 @@ const monthReport = (key) => {
     return rangeReport(from, to);
 };
 
+        if (path === '/api/audit' && req.method === 'GET') {
+            if (me.role !== 'owner') return json(res, 403, { error: 'للمالك بس' });
+            const limit = Math.min(500, Math.max(20, Number(url.searchParams.get('limit')) || 200));
+            const rows = await many('SELECT at, actor, role, action, detail FROM audit ORDER BY at DESC LIMIT ?', [limit]);
+            return json(res, 200, { entries: rows.map((row) => ({ at: Number(row.at), actor: row.actor, role: row.role, action: row.action, detail: row.detail })) });
+        }
+
+        if (path === '/api/backup' && req.method === 'POST') {
+            if (me.role !== 'owner') return json(res, 403, { error: 'للمالك بس' });
+            const info = await makeBackup('يدوي');
+            await logAudit(me, 'backup', 'نسخة احتياطية يدوية');
+            return json(res, 200, { ok: true, ...info });
+        }
+
+        if (path === '/api/backups' && req.method === 'GET') {
+            if (me.role !== 'owner') return json(res, 403, { error: 'للمالك بس' });
+            const rows = await many('SELECT id, at, day, LENGTH(payload) AS size FROM backups ORDER BY at DESC LIMIT 40', []);
+            return json(res, 200, { backups: rows.map((row) => ({ id: row.id, at: Number(row.at), day: row.day, bytes: Number(row.size) || 0 })) });
+        }
+
+        if (path === '/api/backup' && req.method === 'GET') {
+            if (me.role !== 'owner') return json(res, 403, { error: 'للمالك بس' });
+            const row = await one('SELECT day, payload FROM backups WHERE id = ?', [url.searchParams.get('id') || '']);
+            if (!row) return json(res, 404, { error: 'النسخة مش موجودة' });
+            const payload = Buffer.from(row.payload);
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-disposition': `attachment; filename="paris-backup-${row.day}.json"`, 'cache-control': 'no-store' });
+            return res.end(payload);
+        }
+
         if (path === '/api/week' && req.method === 'GET') {
             if (me.role !== 'owner') return json(res, 403, { error: 'للمالك بس' });
             return json(res, 200, await weekReport(url.searchParams.get('date') || dateKey(Date.now())));
@@ -419,6 +495,7 @@ const monthReport = (key) => {
             }
             const id = randomUUID();
             await run('INSERT INTO sessions (id, device, started_at, rate, customer, opened_by, planned_seconds) VALUES (?,?,?,?,?,?,?)', [id, n, Date.now(), settings.hourly, String(customer || ''), me.name, planned]);
+            await logAudit(me, 'session.open', `جهاز ${n} · ${planned ? 'مدة ' + planned / 60 + ' دقيقة' : 'مفتوح'}`);
             return json(res, 200, { id, plannedSeconds: planned });
         }
 
@@ -443,13 +520,16 @@ const monthReport = (key) => {
                     await run('UPDATE sessions SET planned_seconds = ? WHERE id = ?', [Math.round(mins * 60), row.id]);
                 }
             }
+            if (body.extendMinutes !== undefined) await logAudit(me, 'session.extend', `جهاز ${row.device} · +${Number(body.extendMinutes)} دقيقة`);
+            if (body.planned !== undefined) await logAudit(me, 'session.planned', `جهاز ${row.device} · ${body.planned === null ? 'مفتوح' : Number(body.planned) + ' دقيقة'}`);
+            if (body.customer !== undefined && body.extendMinutes === undefined && body.planned === undefined) await logAudit(me, 'session.customer', `جهاز ${row.device} · ${String(body.customer || '')}`);
             return json(res, 200, { ok: true });
         }
 
         const orderMatch = path.match(/^\/api\/sessions\/([\w-]+)\/orders$/);
         if (orderMatch && req.method === 'POST') {
             const { productId, delta = 1 } = await readBody(req);
-            const session = await one('SELECT id FROM sessions WHERE id = ? AND closed_at IS NULL', [orderMatch[1]]);
+            const session = await one('SELECT id, device FROM sessions WHERE id = ? AND closed_at IS NULL', [orderMatch[1]]);
             if (!session) return json(res, 404, { error: 'الجلسة مش موجودة' });
             const product = (await getSettings()).products.find((p) => p.id === productId);
             if (!product || product.price === null) return json(res, 400, { error: 'المنتج مش موجود' });
@@ -462,6 +542,7 @@ const monthReport = (key) => {
             } else if (step > 0) {
                 await run('INSERT INTO session_orders (id, session_id, product_id, name, price, qty) VALUES (?,?,?,?,?,1)', [randomUUID(), session.id, product.id, product.name, product.price]);
             }
+            await logAudit(me, 'session.order', `جهاز ${session.device} · ${step > 0 ? '+' : '-'}${product.name}`);
             return json(res, 200, { ok: true });
         }
 
@@ -478,6 +559,7 @@ const monthReport = (key) => {
             const value = taken === undefined || taken === null || taken === '' ? computed : Number(taken);
             if (!Number.isFinite(value) || value < 0) return json(res, 400, { error: 'المبلغ غلط' });
             await run('UPDATE sessions SET closed_at = ?, closed_by = ?, seconds = ?, computed = ?, taken = ? WHERE id = ?', [now, me.name, seconds, computed, r2(value), session.id]);
+            await logAudit(me, 'session.close', `جهاز ${session.device} · محسوب ${computed} · اتاخد ${r2(value)} · ${Math.round(seconds / 60)} دقيقة`);
             return json(res, 200, { computed, taken: r2(value), orders: ordersTotal(await sessionOrders(session.id)), seconds });
         }
 
@@ -494,6 +576,7 @@ const monthReport = (key) => {
             const total = ordersTotal(clean);
             const id = randomUUID();
             await run('INSERT INTO sales (id, at, lines, total, sold_by) VALUES (?,?,?,?,?)', [id, Date.now(), JSON.stringify(clean), total, me.name]);
+            await logAudit(me, 'sale', `بيع سريع ${total} ج.م · ${clean.reduce((sum, line) => sum + line.qty, 0)} صنف`);
             return json(res, 200, { id, total });
         }
 
@@ -510,7 +593,9 @@ const monthReport = (key) => {
             if (allowed.rounding !== undefined && !['exact', 'half', 'hour'].includes(allowed.rounding)) return json(res, 400, { error: 'طريقة الحساب غلط' });
             if (allowed.devices !== undefined && (!Array.isArray(allowed.devices) || allowed.devices.length < 1 || allowed.devices.length > 30)) return json(res, 400, { error: 'عدد الأجهزة لازم يكون بين 1 و30' });
             if (allowed.products !== undefined) allowed.products = allowed.products.map((p) => ({ id: String(p.id), name: String(p.name || ''), price: p.price === null || p.price === '' || p.price === undefined ? null : r2(Number(p.price)), category: String(p.category || '') }));
-            return json(res, 200, { settings: await putSettings(allowed) });
+            const updated = await putSettings(allowed);
+            await logAudit(me, 'settings', Object.keys(allowed).join(' · '));
+            return json(res, 200, { settings: updated });
         }
 
         if (path === '/api/accounts' && req.method === 'POST') {
@@ -523,6 +608,7 @@ const monthReport = (key) => {
             if (await one('SELECT id FROM accounts WHERE name = ?', [cleanName])) return json(res, 409, { error: 'الاسم مستخدم' });
             const { salt, hash } = hashPin(given);
             await run('INSERT INTO accounts (id, name, pin_salt, pin_hash, pin_enc, role, active, created_at) VALUES (?,?,?,?,?,?,?,?)', [randomUUID(), cleanName, salt, hash, sealPin(given), role === 'owner' ? 'owner' : 'staff', 1, Date.now()]);
+            await logAudit(me, 'account.add', `موظف جديد: ${cleanName}`);
             return json(res, 200, { ok: true, pin: given });
         }
 
@@ -535,6 +621,7 @@ const monthReport = (key) => {
             if (req.method === 'DELETE') {
                 await run('UPDATE accounts SET active = 0 WHERE id = ?', [target.id]);
                 await run('DELETE FROM tokens WHERE account_id = ?', [target.id]);
+                await logAudit(me, 'account.disable', `إيقاف: ${target.name}`);
                 return json(res, 200, { ok: true });
             }
             const body = await readBody(req);
@@ -547,6 +634,8 @@ const monthReport = (key) => {
                 await run('DELETE FROM tokens WHERE account_id = ?', [target.id]);
             }
             if (body.active !== undefined) await run('UPDATE accounts SET active = ? WHERE id = ?', [body.active ? 1 : 0, target.id]);
+            if (freshPin) await logAudit(me, 'account.pin', `رقم سري جديد: ${target.name}`);
+            if (body.active !== undefined) await logAudit(me, body.active ? 'account.enable' : 'account.disable', target.name);
             return json(res, 200, { ok: true, pin: freshPin });
         }
 
@@ -556,7 +645,18 @@ const monthReport = (key) => {
             if (!file.startsWith(root) || !existsSync(file) || statSync(file).isDirectory()) file = join(root, 'index.html');
             if (!existsSync(file)) return json(res, 404, { error: 'not found' });
             const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml', '.json': 'application/json; charset=utf-8', '.woff2': 'font/woff2', '.ttf': 'font/ttf' };
-            res.writeHead(200, { 'content-type': types[extname(file)] || 'application/octet-stream', 'cache-control': 'no-cache' });
+            const info = statSync(file);
+            const etag = `W/"${info.size.toString(16)}-${Math.floor(info.mtimeMs).toString(16)}"`;
+            const type = types[extname(file)] || 'application/octet-stream';
+            const compressible = /^(text\/|application\/json|image\/svg)/.test(type);
+            if (req.headers['if-none-match'] === etag) { res.writeHead(304, { etag, 'cache-control': 'no-cache' }); return res.end(); }
+            const headers = { 'content-type': type, etag, 'cache-control': 'no-cache', vary: 'accept-encoding' };
+            if (compressible && info.size > 1024 && String(req.headers['accept-encoding'] || '').includes('gzip')) {
+                headers['content-encoding'] = 'gzip';
+                res.writeHead(200, headers);
+                return res.end(gzipSync(readFileSync(file)));
+            }
+            res.writeHead(200, headers);
             return createReadStream(file).pipe(res);
         }
 
@@ -566,5 +666,8 @@ const monthReport = (key) => {
         return json(res, 400, { error: error.message === 'bad json' ? 'بيانات غلط' : 'حصل خطأ' });
     }
 });
+
+makeBackup('بداية التشغيل').then((info) => console.log('backup ready', info.bytes)).catch((error) => console.error('backup failed', error.message));
+setInterval(() => { makeBackup('تلقائي').catch((error) => console.error('backup failed', error.message)); }, 6 * 3600 * 1000);
 
 server.listen(PORT, () => console.log(`paris server on :${PORT}`));

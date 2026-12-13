@@ -15,6 +15,11 @@ const S = {
     setup: null,
     products: null,
     report: { week: null, month: null },
+    dayFull: null,
+    audit: null,
+    backups: null,
+    netWarn: false,
+    alerted: {},
     anchor: { week: '', month: '' },
 };
 
@@ -89,6 +94,63 @@ async function loadReport(kind, dateText) {
     render();
 }
 
+let audioCtx = null;
+function armAudio() {
+    try {
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+    } catch { /* الصوت مش متاح */ }
+}
+
+function beep(times = 3) {
+    armAudio();
+    if (!audioCtx) return;
+    for (let i = 0; i < times; i += 1) {
+        const start = audioCtx.currentTime + i * 0.42;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = 880;
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(0.35, start + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.32);
+        osc.connect(gain).connect(audioCtx.destination);
+        osc.start(start);
+        osc.stop(start + 0.34);
+    }
+}
+
+function checkAlerts(active) {
+    if (!Array.isArray(active)) return;
+    const finished = active.filter((s) => s.done);
+    const fresh = finished.filter((s) => !S.alerted[s.id]);
+    if (!fresh.length) return;
+    fresh.forEach((s) => { S.alerted[s.id] = true; });
+    beep(4);
+    try {
+        if ('Notification' in window && Notification.permission === 'granted') {
+            const names = fresh.map((s) => (S.data && S.data.settings.devices[s.device - 1]) || 'جهاز ' + s.device).join('، ');
+            new Notification('خلص الوقت', { body: names });
+        }
+    } catch { /* التنبيه مش متاح */ }
+    if (S.view.name === 'board') render();
+}
+
+async function loadDay() {
+    try { S.dayFull = await api('/api/day'); } catch (error) { S.error = error.message; }
+    render();
+}
+
+async function loadAudit() {
+    try { S.audit = (await api('/api/audit?limit=300')).entries; } catch (error) { S.error = error.message; }
+    render();
+}
+
+async function loadBackups() {
+    try { S.backups = (await api('/api/backups')).backups; } catch (error) { S.error = error.message; }
+    render();
+}
+
 function toast(text) {
     S.flash = text;
     render();
@@ -103,12 +165,15 @@ async function refresh() {
         const data = await api('/api/state');
         S.data = data;
         S.me = data.me;
+        S.netWarn = false;
+        checkAlerts(data.active);
         if (!S.products) S.products = data.settings.products.map((p) => ({ ...p }));
         const active = document.activeElement;
         const typing = active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA');
         if (!typing) render();
     } catch (error) {
         S.error = error.message;
+        if (error.message === 'حصل خطأ' || /fetch|network|Failed/i.test(String(error.message))) S.netWarn = true;
         render();
     }
 }
@@ -145,7 +210,7 @@ function header() {
     const owner = S.me && S.me.role === 'owner';
     const today = new Date().toLocaleDateString('ar-EG-u-nu-latn', { weekday: 'long', day: 'numeric', month: 'long' });
     const tabs = [['board', 'الأجهزة'], ['sale', 'بيع سريع']];
-    if (owner) tabs.push(['day', 'حساب اليوم'], ['week', 'الأسبوع'], ['month', 'الشهر'], ['settings', 'الإعدادات']);
+    if (owner) tabs.push(['day', 'حساب اليوم'], ['week', 'الأسبوع'], ['month', 'الشهر'], ['audit', 'السجل'], ['settings', 'الإعدادات']);
     const current = S.view.name === 'device' || S.view.name === 'close' ? 'board' : S.view.name;
     return `<h1>${esc(shopTitle())}</h1>
     <p class="head-fact">${esc(today)} · ${esc(owner ? S.data.settings.ownerName : 'موظف')}</p>
@@ -181,7 +246,7 @@ function boardView() {
         }
         const left = s.plannedSeconds ? Math.max(0, s.plannedSeconds - s.seconds) : null;
         return `<div class="card busy${s.done ? ' done' : ''}">
-            <div class="card-top"><span class="name">${esc(name)}</span><span class="pill busy">${s.done ? 'خلص الوقت' : 'شغال'}</span></div>
+            <div class="card-top"><span class="name">${esc(name)}</span><span class="pill ${s.done ? 'alert' : 'busy'}">${s.done ? 'خلص الوقت' : 'شغال'}</span></div>
             <div class="timer">${duration(s.seconds)}</div>
             <p class="muted">${s.done ? 'الوقت المحدد خلص · ' + duration(s.plannedSeconds) : esc(s.customer || 'بدأ ' + clock(s.startedAt))}${s.orders.length ? ` · ${s.orders.reduce((a, o) => a + o.qty, 0)} طلب` : ''}${!s.done && left !== null ? ` · فاضل ${spoken(left)}` : ''}</p>
             <div class="money-line"><span>اللعب <b>${money(s.computed)}</b></span>${s.ordersTotal ? `<span>الطلبات <b>${money(s.ordersTotal)}</b></span>` : ''}</div>
@@ -321,8 +386,8 @@ function saleView() {
 }
 
 function dayView() {
-    const day = S.data.day;
-    const week = S.view.week || null;
+    const day = S.dayFull;
+    if (!day) return '<p class="muted">بنجهّب حساب اليوم…</p>';
     const devices = day.byDevice.map((d) => `<div class="line"><div class="line-main"><span class="line-name">${esc(S.data.settings.devices[d.device - 1])}</span><span class="line-note">${d.sessions} جلسة · ${spoken(d.seconds)}</span></div><span class="line-total">${money(d.play)}</span></div>`).join('');
     const cats = day.byCategory.map((c) => `<div class="line"><div class="line-main"><span class="line-name">${esc(c.name)}</span></div><span class="line-total">${money(c.money)}</span></div>`).join('');
     const prods = day.byProduct.slice(0, 6).map((p) => `<div class="line"><div class="line-main"><span class="line-name">${esc(p.name)}</span><span class="line-note">${p.qty} قطعة</span></div><span class="line-total">${money(p.money)}</span></div>`).join('');
@@ -389,6 +454,32 @@ function reportView(kind) {
     <div class="block"><p class="block-label">يوم بيوم</p>${days}</div>`;
 }
 
+const ACTION_LABELS = {
+    'setup': 'أول تشغيل',
+    'session.open': 'بدأ جلسة',
+    'session.extend': 'زوّد وقت',
+    'session.planned': 'غيّر المدة',
+    'session.customer': 'اسم العميل',
+    'session.order': 'طلب',
+    'session.close': 'قفل جلسة',
+    'sale': 'بيع سريع',
+    'settings': 'تعديل الإعدادات',
+    'account.add': 'ضاف موظف',
+    'account.pin': 'رقم سري جديد',
+    'account.enable': 'شغّل حساب',
+    'account.disable': 'وقف حساب',
+    'backup': 'نسخة احتياطية',
+};
+
+function auditView() {
+    if (!S.audit) return '<p class="muted">بنجهّب السجل…</p>';
+    const rows = S.audit.map((e) => `<div class="line">
+        <div class="line-main"><span class="line-name">${esc(ACTION_LABELS[e.action] || e.action)}</span>
+        <span class="line-note">${esc(e.detail || '')} · ${esc(e.actor || '')} · ${new Date(e.at).toLocaleString('ar-EG-u-nu-latn', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })}</span></div>
+    </div>`).join('');
+    return `<div class="block"><p class="block-label">كل حركة على النظام</p>${rows || '<p class="empty">مفيش حركات مسجلة لسه.</p>'}</div>`;
+}
+
 function settingsView() {
     const s = S.data.settings;
     const accounts = (S.data.accounts || []).filter((a) => a.role !== 'owner').map((a) => `<div class="line">
@@ -439,6 +530,15 @@ function settingsView() {
             <div class="field"><label>الرقم السري (سيتم توليده لو سايبه فاضي)</label><input data-f="newPin" inputmode="numeric" value="${esc(S.form.newPin)}"></div>
         </div>
         <button class="btn small" data-a="add-account">ضيف موظف</button>
+    </div>
+    <div class="block">
+        <p class="block-label">النسخ الاحتياطي</p>
+        <p class="muted">نسخة بتتعمل لوحدها كل 6 ساعات وكل مرة السيرفر يشتغل. آخر 40 نسخة محفوظة.</p>
+        <div class="row-buttons">
+            <button class="btn small" data-a="backup-now">اعمل نسخة دلوقتي</button>
+            ${S.backups && S.backups.length ? `<a class="btn ghost small" href="/api/backup?id=${esc(S.backups[0].id)}">نزّل آخر نسخة</a>` : ''}
+        </div>
+        ${(S.backups || []).slice(0, 5).map((b) => `<div class="line"><div class="line-main"><span class="line-name">${esc(b.day)}</span><span class="line-note">${new Date(b.at).toLocaleTimeString('ar-EG-u-nu-latn', { hour: '2-digit', minute: '2-digit' })} · ${Math.round(b.bytes / 1024)} ك.ب</span></div><a class="btn ghost small" href="/api/backup?id=${esc(b.id)}">نزّل</a></div>`).join('')}
     </div>`;
 }
 
@@ -461,9 +561,10 @@ function render() {
     else if (S.view.name === 'day' && owner) body = dayView();
     else if (S.view.name === 'week' && owner) body = reportView('week');
     else if (S.view.name === 'month' && owner) body = reportView('month');
+    else if (S.view.name === 'audit' && owner) body = auditView();
     else if (S.view.name === 'settings' && owner) body = settingsView();
     else body = boardView();
-    app.innerHTML = `${header()}${S.flash ? `<p class="flash">${esc(S.flash)}</p>` : ''}${body}
+    app.innerHTML = `${header()}${S.netWarn ? '<p class="flash warn">النت واقف أو ضعيف… بنحاول نوصل تاني</p>' : ''}${S.flash ? `<p class="flash">${esc(S.flash)}</p>` : ''}${body}
         <p class="muted" style="margin-top:28px">${owner ? 'الأسعار والأسماء والمنتجات بتتعدل من الإعدادات. البيانات محفوظة على السيرفر، وكل الأجهزة بتشوف نفس الحاجة.' : 'وضع الموظف: الأجهزة والبيع بس. حساب اليوم والإعدادات لصاحب المحل.'}</p>`;
 }
 
@@ -517,6 +618,9 @@ const actions = {
         S.cart = {};
         render();
         if (id === 'week' || id === 'month') loadReport(id, S.anchor[id] || '');
+        if (id === 'day') loadDay();
+        if (id === 'audit') loadAudit();
+        if (id === 'settings') loadBackups();
     },
     async 'report-step'(kind, step) {
         const delta = Number(step) || 0;
@@ -529,6 +633,9 @@ const actions = {
         await loadReport(kind, key);
     },
     back() { S.view = { name: 'board' }; render(); },
+    async 'backup-now'() {
+        try { await api('/api/backup', 'POST'); await loadBackups(); toast('اتعملت نسخة جديدة'); } catch (error) { toast(error.message); }
+    },
     'back-device'() { S.view = { name: 'device', device: S.view.device }; S.form.closeValue = ''; render(); },
     startopts(n) { S.view = { name: 'start', device: Number(n) }; S.form.startMinutes = ''; render(); },
     async 'start-custom'(n) {
@@ -657,6 +764,7 @@ const actions = {
     },
 };
 
+document.addEventListener('pointerdown', armAudio, { once: false });
 document.addEventListener('click', async (event) => {
     const el = event.target.closest('[data-a]');
     if (!el) return;

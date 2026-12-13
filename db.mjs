@@ -50,12 +50,29 @@ CREATE TABLE IF NOT EXISTS sales (
   total DOUBLE PRECISION NOT NULL,
   sold_by TEXT
 );
+CREATE TABLE IF NOT EXISTS audit (
+  id TEXT PRIMARY KEY,
+  seq ${pg ? 'BIGSERIAL' : 'INTEGER'},
+  at BIGINT NOT NULL,
+  actor TEXT,
+  role TEXT,
+  action TEXT NOT NULL,
+  detail TEXT
+);
+CREATE TABLE IF NOT EXISTS backups (
+  id TEXT PRIMARY KEY,
+  at BIGINT NOT NULL,
+  day TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_closed ON sessions(closed_at);
 CREATE INDEX IF NOT EXISTS idx_orders_session ON session_orders(session_id);
+CREATE INDEX IF NOT EXISTS idx_audit_at ON audit(at);
+CREATE INDEX IF NOT EXISTS idx_backups_day ON backups(day);
 `;
 
 export async function initDb({ databaseUrl, sqlitePath }) {
