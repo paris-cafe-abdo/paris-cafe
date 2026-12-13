@@ -21,12 +21,17 @@ const DRINK_CATALOGUE = [
 
 const r2 = (n) => Math.round(Number(n) * 100) / 100;
 
+const SHOP_NAME = String(process.env.SHOP_NAME || 'كافيه باريس').trim() || 'كافيه باريس';
+const DEVICE_COUNT = Math.min(30, Math.max(1, Number.parseInt(process.env.DEVICE_COUNT || '8', 10) || 8));
+const SEED_STAFF = String(process.env.SEED_STAFF ?? '1') !== '0';
+
 function defaultSettings() {
     return {
+        shopName: SHOP_NAME,
         ownerName: 'سعد',
         hourly: 30,
         rounding: 'exact',
-        devices: ['جهاز 1', 'جهاز 2', 'جهاز 3', 'جهاز 4', 'جهاز 5', 'جهاز 6', 'جهاز 7', 'جهاز 8'],
+        devices: Array.from({ length: DEVICE_COUNT }, (_, i) => `جهاز ${i + 1}`),
         categories: [...DRINK_CATEGORIES],
         products: DRINK_CATALOGUE.map((p) => ({ ...p })),
     };
@@ -206,12 +211,12 @@ const accountCount = await one('SELECT COUNT(*) AS n FROM accounts');
 if (Number(accountCount.n) === 0) {
     await run('INSERT INTO accounts (id, name, pin_salt, pin_hash, role, active, created_at) VALUES (?,?,?,?,?,?,?)', [randomUUID(), (await getSettings()).ownerName, '', '', 'owner', 1, Date.now()]);
     console.log('seeded owner account without pin');
-    for (const name of ['أدم', 'يوسف', 'عبده']) {
+    for (const name of SEED_STAFF ? ['أدم', 'يوسف', 'عبده'] : []) {
         const pin = newPin();
         const { salt, hash } = hashPin(pin);
         await run('INSERT INTO accounts (id, name, pin_salt, pin_hash, pin_enc, role, active, created_at) VALUES (?,?,?,?,?,?,?,?)', [randomUUID(), name, salt, hash, sealPin(pin), 'staff', 1, Date.now()]);
     }
-    console.log('seeded staff accounts');
+    if (SEED_STAFF) console.log('seeded staff accounts');
 }
 
 const server = createServer(async (req, res) => {
@@ -229,7 +234,7 @@ const server = createServer(async (req, res) => {
         if (path === '/api/setup' && req.method === 'GET') {
             const owner = await one("SELECT pin_hash FROM accounts WHERE role = 'owner' ORDER BY created_at LIMIT 1");
             const settings = await getSettings();
-            return json(res, 200, { needsSetup: !owner || !owner.pin_hash, ownerName: settings.ownerName });
+            return json(res, 200, { needsSetup: !owner || !owner.pin_hash, ownerName: settings.ownerName, shopName: settings.shopName });
         }
 
         if (path === '/api/setup' && req.method === 'POST') {
@@ -364,14 +369,14 @@ const server = createServer(async (req, res) => {
             if (me.role !== 'owner') return json(res, 403, { error: 'للمالك بس' });
             const patch = await readBody(req);
             const allowed = {};
-            for (const key of ['ownerName', 'hourly', 'rounding', 'devices', 'categories', 'products']) if (patch[key] !== undefined) allowed[key] = patch[key];
+            for (const key of ['shopName', 'ownerName', 'hourly', 'rounding', 'devices', 'categories', 'products']) if (patch[key] !== undefined) allowed[key] = patch[key];
             if (allowed.hourly !== undefined) {
                 const value = Number(allowed.hourly);
                 if (!Number.isFinite(value) || value <= 0) return json(res, 400, { error: 'السعر غلط' });
                 allowed.hourly = r2(value);
             }
             if (allowed.rounding !== undefined && !['exact', 'half', 'hour'].includes(allowed.rounding)) return json(res, 400, { error: 'طريقة الحساب غلط' });
-            if (allowed.devices !== undefined && (!Array.isArray(allowed.devices) || allowed.devices.length !== 8)) return json(res, 400, { error: 'لازم 8 أجهزة' });
+            if (allowed.devices !== undefined && (!Array.isArray(allowed.devices) || allowed.devices.length < 1 || allowed.devices.length > 30)) return json(res, 400, { error: 'عدد الأجهزة لازم يكون بين 1 و30' });
             if (allowed.products !== undefined) allowed.products = allowed.products.map((p) => ({ id: String(p.id), name: String(p.name || ''), price: p.price === null || p.price === '' || p.price === undefined ? null : r2(Number(p.price)), category: String(p.category || '') }));
             return json(res, 200, { settings: await putSettings(allowed) });
         }

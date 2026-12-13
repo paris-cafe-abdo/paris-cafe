@@ -102,9 +102,13 @@ async function refresh() {
 }
 
 // ---------------- views ----------------
+function shopTitle() {
+    const s = (S.data && S.data.settings) || {};
+    return s.shopName || S.shopName || 'كافيه باريس';
+}
 function setupView() {
     return `<div class="login">
-        <h1>كافيه باريس</h1>
+        <h1>${esc(shopTitle())}</h1>
         <p class="muted" style="text-align:center">أول تشغيل: حدد اسمك والرقم السري بتاعك</p>
         <div class="field"><label for="sn">اسمك</label><input id="sn" data-f="setupName" value="${esc(S.form.setupName)}" autocomplete="name"></div>
         <div class="field"><label for="sp">الرقم السري (4 لـ8 أرقام)</label><input id="sp" data-f="setupPin" type="password" inputmode="numeric" value="${esc(S.form.setupPin)}"></div>
@@ -116,7 +120,7 @@ function setupView() {
 
 function loginView() {
     return `<div class="login">
-        <h1>كافيه باريس</h1>
+        <h1>${esc(shopTitle())}</h1>
         <p class="muted" style="text-align:center">ادخل باسمك والرقم السري</p>
         <div class="field"><label for="ln">الاسم</label><input id="ln" data-f="loginName" value="${esc(S.form.loginName)}" autocomplete="username"></div>
         <div class="field"><label for="lp">الرقم السري</label><input id="lp" data-f="loginPin" type="password" inputmode="numeric" value="${esc(S.form.loginPin)}" autocomplete="current-password"></div>
@@ -131,7 +135,7 @@ function header() {
     const tabs = [['board', 'الأجهزة'], ['sale', 'بيع سريع']];
     if (owner) tabs.push(['day', 'حساب اليوم'], ['settings', 'الإعدادات']);
     const current = S.view.name === 'device' || S.view.name === 'close' ? 'board' : S.view.name;
-    return `<h1>كافيه باريس</h1>
+    return `<h1>${esc(shopTitle())}</h1>
     <p class="head-fact">${esc(today)} · ${esc(owner ? S.data.settings.ownerName : 'موظف')}</p>
     <p class="intro">اضغط على جهاز فاضي تبدأ جلسة، والوقت والمبلغ بيزيدوا مع الساعة. كل حاجة بتتسجل في يومية النهارده.</p>
     <div class="bar">
@@ -347,6 +351,7 @@ function settingsView() {
 }
 
 function render() {
+    document.title = shopTitle();
     if (!S.token) {
         app.innerHTML = S.setup ? setupView() : loginView();
         return;
@@ -398,7 +403,7 @@ const actions = {
             await refresh();
             render();
         } catch (error) {
-            if (error.needsSetup) { S.setup = true; S.form.setupName = error.ownerName || S.form.loginName; }
+            if (error.needsSetup) { S.setup = true; S.shopName = error.shopName || S.shopName; S.form.setupName = error.ownerName || S.form.loginName; }
             S.error = error.message;
             render();
         }
@@ -601,6 +606,7 @@ if (S.token) {
 } else {
     fetch('/api/setup').then((r) => r.json()).then((info) => {
         S.setup = !!info.needsSetup;
+        S.shopName = info.shopName || '';
         S.form.setupName = info.ownerName || 'سعد';
         render();
     }).catch(() => render());
