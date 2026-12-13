@@ -256,7 +256,7 @@ function boardView() {
             <div class="timer">${duration(s.seconds)}</div>
             <p class="muted">${s.done ? 'الوقت المحدد خلص · ' + duration(s.plannedSeconds) : esc(s.customer || 'بدأ ' + clock(s.startedAt))}${s.orders.length ? ` · ${s.orders.reduce((a, o) => a + o.qty, 0)} طلب` : ''}${!s.done && left !== null ? ` · فاضل ${spoken(left)}` : ''}</p>
             <div class="money-line"><span>اللعب <b>${money(s.computed)}</b></span>${s.ordersTotal ? `<span>الطلبات <b>${money(s.ordersTotal)}</b></span>` : ''}</div>
-            <button class="btn primary" data-a="open:${n}">الحساب والطلبات</button>
+            ${s.done ? `<button class="btn primary" data-a="close-at:${n}">اقفل وعدّل المبلغ</button><button class="btn ghost small" data-a="open:${n}">الطلبات</button>` : `<button class="btn primary" data-a="open:${n}">الحساب والطلبات</button>`}
         </div>`;
     }).join('');
     return `${strip}${shiftBar}<div class="grid">${cards}</div>`;
@@ -339,6 +339,7 @@ function deviceView() {
             <div><p class="kicker">جلسة شغالة</p><h3>${esc(settings.devices[n - 1])}</h3></div>
             <button class="btn ghost small" data-a="back">رجوع للأجهزة</button>
         </div>
+        ${s.done ? `<div class="block"><button class="btn primary" data-a="close">اقفل وعدّل المبلغ</button><p class="muted">الوقت خلص — تقدر تعدّل المبلغ قبل الحفظ، والفرق بيتسجل.</p></div>` : ''}
         <div class="figures">
             <div class="figure"><span class="k">الوقت</span><span class="v big">${duration(s.seconds)}</span><span class="n">${spoken(s.seconds)}${s.plannedSeconds ? ' · المدة المحددة ' + spoken(s.plannedSeconds) : ''}</span></div>
             <div class="figure"><span class="k">وقت اللعب</span><span class="v">${money(s.computed)}</span><span class="n">بالساعة ${money(s.rate)} · بدأ ${clock(s.startedAt)}</span></div>
@@ -750,6 +751,7 @@ const actions = {
     },
     async open(n) { S.view = { name: 'device', device: Number(n) }; S.form.customer = ''; render(); },
     close() { S.form.closeValue = ''; S.view = { name: 'close', device: S.view.device }; render(); },
+    'close-at'(n) { S.form.closeValue = ''; S.view = { name: 'close', device: Number(n) }; render(); },
     setclose(v) { S.form.closeValue = String(v); render(); },
     async add(pid) {
         const s = S.data.active.find((x) => x.device === S.view.device);
