@@ -23,6 +23,9 @@ const S = {
     anchor: { week: '', month: '' },
 };
 
+const AUTO_KEY = 'paris.auto';
+const autoRefresh = () => localStorage.getItem(AUTO_KEY) !== '0';
+
 const r2 = (n) => Math.round(n * 100) / 100;
 const money = (n) => {
     const v = r2(Number(n) || 0);
@@ -217,7 +220,7 @@ function header() {
     <p class="intro">اضغط على جهاز فاضي تبدأ جلسة، والوقت والمبلغ بيزيدوا مع الساعة. كل حاجة بتتسجل في يومية النهارده.</p>
     <div class="bar">
         <nav class="tabs">${tabs.map(([id, label]) => `<button class="tab" data-a="tab:${id}" aria-current="${current === id ? 'page' : 'false'}">${label}</button>`).join('')}</nav>
-        <div class="role"><span class="muted">${esc(S.me.name)}</span><button class="btn ghost small" data-a="logout">خروج</button></div>
+        <div class="role"><button class="btn ghost small" data-a="refresh-now">تحديث</button><span class="muted">${esc(S.me.name)}</span><button class="btn ghost small" data-a="logout">خروج</button></div>
     </div>`;
 }
 
@@ -572,6 +575,11 @@ function settingsView() {
         <button class="btn small" data-a="add-account">ضيف موظف</button>
     </div>
     <div class="block">
+        <p class="block-label">التحديث التلقائي</p>
+        <p class="muted">${autoRefresh() ? 'شغال: الشاشة بتتحدّث لوحدها كل 3 ثواني.' : 'مقفول: الشاشة مش بتتحدّث غير لما تضغط «تحديث».'}</p>
+        <button class="btn small ${autoRefresh() ? 'primary' : ''}" data-a="toggle-auto">${autoRefresh() ? 'قفّل التحديث التلقائي' : 'شغّل التحديث التلقائي'}</button>
+    </div>
+    <div class="block">
         <p class="block-label">النسخ الاحتياطي</p>
         <p class="muted">نسخة بتتعمل لوحدها كل 6 ساعات وكل مرة السيرفر يشتغل. آخر 40 نسخة محفوظة.</p>
         <div class="row-buttons">
@@ -675,6 +683,17 @@ const actions = {
         await loadReport(kind, key);
     },
     back() { S.view = { name: 'board' }; render(); },
+    async 'refresh-now'() {
+        await refresh();
+        if (S.view.name === 'day') await loadDay();
+        else if (S.view.name === 'week' || S.view.name === 'month') await loadReport(S.view.name, S.anchor[S.view.name] || '');
+        else if (S.view.name === 'audit') await loadAudit();
+        toast('اتحدّث');
+    },
+    'toggle-auto'() {
+        localStorage.setItem(AUTO_KEY, autoRefresh() ? '0' : '1');
+        render();
+    },
     async 'backup-now'() {
         try { await api('/api/backup', 'POST'); await loadBackups(); toast('اتعملت نسخة جديدة'); } catch (error) { toast(error.message); }
     },
@@ -907,7 +926,7 @@ setInterval(() => {
     }
 }, 1000);
 
-setInterval(refresh, 3000);
+setInterval(() => { if (autoRefresh() && document.visibilityState !== 'hidden') refresh(); }, 3000);
 if (S.token) {
     refresh();
 } else {
