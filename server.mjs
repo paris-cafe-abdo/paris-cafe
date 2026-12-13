@@ -123,6 +123,12 @@ const dateKey = (ts) => {
     const d = new Date(ts);
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
+const startOfWeek = (key) => {
+    const base = startOfDay(key);
+    const day = new Date(base).getDay();
+    const back = (day + 1) % 7;
+    return base - back * 86400000;
+};
 const startOfDay = (key) => {
     const [y, m, d] = key.split('-').map(Number);
     return new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
@@ -185,6 +191,7 @@ async function dayReport(key) {
     }
     for (const sale of sales) {
         const lines = JSON.parse(sale.lines);
+        orderSales = r2(orderSales + Number(sale.total) || 0);
         addLines(lines);
         receipts.push({ id: sale.id, kind: 'sale', at: Number(sale.at), device: null, customer: '', seconds: 0, computed: Number(sale.total), taken: Number(sale.total), orders: lines, total: Number(sale.total), by: sale.sold_by });
     }
@@ -287,6 +294,57 @@ const server = createServer(async (req, res) => {
                 body.accounts = rows.map((a) => ({ id: a.id, name: a.name, role: a.role, active: Number(a.active), pin: a.role === 'owner' ? null : openPin(a.pin_enc) }));
             }
             return json(res, 200, body);
+        }
+
+async function weekReport(key) {
+    const from = startOfWeek(key);
+    const byProduct = {};
+    const byCategory = {};
+    const days = [];
+    let total = 0;
+    let play = 0;
+    let sales = 0;
+    let sessions = 0;
+    let seconds = 0;
+    for (let i = 0; i < 7; i += 1) {
+        const day = await dayReport(dateKey(from + i * 86400000));
+        days.push({ date: day.date, total: day.total, play: day.play, sales: day.sales, sessions: day.sessions, seconds: day.seconds });
+        total = r2(total + day.total);
+        play = r2(play + day.play);
+        sales = r2(sales + day.sales);
+        sessions += day.sessions;
+        seconds += day.seconds;
+        for (const row of day.byProduct) {
+            const entry = byProduct[row.name] || { name: row.name, qty: 0, money: 0 };
+            entry.qty += Number(row.qty);
+            entry.money = r2(entry.money + row.money);
+            byProduct[row.name] = entry;
+        }
+        for (const row of day.byCategory) byCategory[row.name] = r2((byCategory[row.name] || 0) + row.money);
+    }
+    const catalogue = (await getSettings()).products;
+    const rows = catalogue.map((item) => {
+        const entry = byProduct[item.name] || { qty: 0, money: 0 };
+        return { id: item.id, name: item.name, category: item.category, price: item.price, qty: entry.qty, money: entry.money };
+    });
+    const extra = Object.values(byProduct).filter((row) => !catalogue.some((item) => item.name === row.name));
+    return {
+        start: dateKey(from),
+        end: dateKey(from + 6 * 86400000),
+        total,
+        play,
+        sales,
+        sessions,
+        seconds,
+        products: [...rows, ...extra],
+        byCategory: Object.entries(byCategory).map(([name, money]) => ({ name, money })).sort((a, b) => b.money - a.money),
+        days,
+    };
+}
+
+        if (path === '/api/week' && req.method === 'GET') {
+            if (me.role !== 'owner') return json(res, 403, { error: 'للمالك بس' });
+            return json(res, 200, await weekReport(url.searchParams.get('date') || dateKey(Date.now())));
         }
 
         if (path === '/api/day' && req.method === 'GET') {

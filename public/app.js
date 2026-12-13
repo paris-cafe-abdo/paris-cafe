@@ -14,6 +14,8 @@ const S = {
     form: { loginName: '', loginPin: '', newName: '', newPin: '', closeValue: '', customer: '', restore: '', setupName: '', setupPin: '', setupPin2: '' },
     setup: null,
     products: null,
+    week: null,
+    weekDate: '',
 };
 
 const r2 = (n) => Math.round(n * 100) / 100;
@@ -77,6 +79,16 @@ async function api(path, method = 'GET', body) {
     return payload;
 }
 
+async function loadWeek(dateText) {
+    try {
+        S.week = await api('/api/week' + (dateText ? '?date=' + encodeURIComponent(dateText) : ''));
+        S.weekDate = dateText || S.week.start;
+    } catch (error) {
+        S.error = error.message;
+    }
+    render();
+}
+
 function toast(text) {
     S.flash = text;
     render();
@@ -133,7 +145,7 @@ function header() {
     const owner = S.me && S.me.role === 'owner';
     const today = new Date().toLocaleDateString('ar-EG-u-nu-latn', { weekday: 'long', day: 'numeric', month: 'long' });
     const tabs = [['board', 'الأجهزة'], ['sale', 'بيع سريع']];
-    if (owner) tabs.push(['day', 'حساب اليوم'], ['settings', 'الإعدادات']);
+    if (owner) tabs.push(['day', 'حساب اليوم'], ['week', 'الأسبوع'], ['settings', 'الإعدادات']);
     const current = S.view.name === 'device' || S.view.name === 'close' ? 'board' : S.view.name;
     return `<h1>${esc(shopTitle())}</h1>
     <p class="head-fact">${esc(today)} · ${esc(owner ? S.data.settings.ownerName : 'موظف')}</p>
@@ -297,6 +309,42 @@ function dayView() {
     <div class="block"><p class="block-label">سجل النهارده</p>${receipts || '<p class="empty">أول ما تقفل جلسة أو تبيع حاجة، هتلاقيها هنا.</p>'}</div>`;
 }
 
+function weekDay(dateKeyText) {
+    const [y, m, d] = String(dateKeyText).split('-').map(Number);
+    return new Date(y, m - 1, d);
+}
+
+function weekLabel(week) {
+    const fmt = (key) => weekDay(key).toLocaleDateString('ar-EG-u-nu-latn', { day: 'numeric', month: 'long' });
+    return `من السبت ${fmt(week.start)} لـ الجمعة ${fmt(week.end)}`;
+}
+
+function weekView() {
+    if (!S.week) return '<p class="muted">بنجهّب حساب الأسبوع…</p>';
+    const week = S.week;
+    const rows = week.products.map((p) => `<div class="line">
+        <div class="line-main"><span class="line-name">${esc(p.name)}</span><span class="line-note">${p.qty} كوباية${p.category ? ' · ' + esc(p.category) : ''}</span></div>
+        <span class="line-total">${money(p.money)}</span>
+    </div>`).join('');
+    const days = week.days.map((d) => `<div class="line">
+        <div class="line-main"><span class="line-name">${esc(weekDay(d.date).toLocaleDateString('ar-EG-u-nu-latn', { weekday: 'long', day: 'numeric', month: 'long' }))}</span>
+        <span class="line-note">${d.sessions} جلسة · ${spoken(d.seconds)}</span></div>
+        <span class="line-total">${money(d.total)}</span>
+    </div>`).join('');
+    const cats = week.byCategory.map((c) => `<div class="line"><div class="line-main"><span class="line-name">${esc(c.name)}</span></div><span class="line-total">${money(c.money)}</span></div>`).join('');
+    return `<div class="figures day">
+        <div class="figure"><span class="k">إجمالي الأسبوع</span><span class="v big teal">${money(week.total)}</span><span class="n">${weekLabel(week)}</span></div>
+        <div class="figure"><span class="k">وقت اللعب</span><span class="v">${money(week.play)}</span><span class="n">${week.sessions} جلسة · ${spoken(week.seconds)}</span></div>
+        <div class="figure"><span class="k">المبيعات</span><span class="v">${money(week.sales)}</span><span class="n">كل المشروبات</span></div>
+    </div>
+    <div class="bar">
+        <div class="role"><button class="btn ghost small" data-a="week-step:-1">الأسبوع اللي فات</button><button class="btn ghost small" data-a="week-step:1">الأسبوع الجاي</button><button class="btn ghost small" data-a="week-step:0">الأسبوع ده</button></div>
+    </div>
+    <div class="block"><p class="block-label">كل صنف في الأسبوع</p>${rows || '<p class="empty">مفيش منتجات متسجلة.</p>'}</div>
+    <div class="block"><p class="block-label">المبيعات حسب النوع</p>${cats || '<p class="empty">مفيش مبيعات في الأسبوع ده.</p>'}</div>
+    <div class="block"><p class="block-label">يوم بيوم</p>${days}</div>`;
+}
+
 function settingsView() {
     const s = S.data.settings;
     const accounts = (S.data.accounts || []).filter((a) => a.role !== 'owner').map((a) => `<div class="line">
@@ -366,6 +414,7 @@ function render() {
     else if (S.view.name === 'close') body = closeView();
     else if (S.view.name === 'sale') body = saleView();
     else if (S.view.name === 'day' && owner) body = dayView();
+    else if (S.view.name === 'week' && owner) body = weekView();
     else if (S.view.name === 'settings' && owner) body = settingsView();
     else body = boardView();
     app.innerHTML = `${header()}${S.flash ? `<p class="flash">${esc(S.flash)}</p>` : ''}${body}
@@ -417,7 +466,20 @@ const actions = {
         S.view = { name: 'board' };
         render();
     },
-    tab(id) { S.view = { name: id }; S.cart = {}; render(); },
+    tab(id) {
+        S.view = { name: id };
+        S.cart = {};
+        render();
+        if (id === 'week') loadWeek(S.weekDate || '');
+    },
+    async 'week-step'(step) {
+        const delta = Number(step) || 0;
+        if (!delta) { S.weekDate = ''; await loadWeek(''); return; }
+        const base = S.week ? weekDay(S.week.start) : new Date();
+        const next = new Date(base.getTime() + delta * 7 * 86400000);
+        const key = `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}-${String(next.getDate()).padStart(2, '0')}`;
+        await loadWeek(key);
+    },
     back() { S.view = { name: 'board' }; render(); },
     'back-device'() { S.view = { name: 'device', device: S.view.device }; S.form.closeValue = ''; render(); },
     async start(n) {
