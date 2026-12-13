@@ -128,19 +128,38 @@ async function accountFromRequest(req) {
     return { id: row.account_id, name: row.name, role: row.role };
 }
 
-const dateKey = (ts) => {
-    const d = new Date(ts);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const SHOP_TZ = process.env.SHOP_TZ || 'Africa/Cairo';
+const tzFormat = new Intl.DateTimeFormat('en-CA', { timeZone: SHOP_TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+const tzParts = (ts) => {
+    const out = {};
+    for (const part of tzFormat.formatToParts(new Date(ts))) out[part.type] = part.value;
+    return out;
 };
-const startOfWeek = (key) => {
-    const base = startOfDay(key);
-    const day = new Date(base).getDay();
-    const back = (day + 1) % 7;
-    return base - back * 86400000;
+const dateKey = (ts) => {
+    const p = tzParts(ts);
+    return `${p.year}-${p.month}-${p.day}`;
 };
 const startOfDay = (key) => {
     const [y, m, d] = key.split('-').map(Number);
-    return new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
+    const guess = Date.UTC(y, m - 1, d, 0, 0, 0, 0);
+    const p = tzParts(guess);
+    const asUtc = Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour), Number(p.minute), Number(p.second));
+    return guess - (asUtc - guess);
+};
+const addDays = (key, n) => {
+    const [y, m, d] = key.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, d) + n * 86400000).toISOString().slice(0, 10);
+};
+const startOfWeek = (key) => {
+    const [y, m, d] = key.split('-').map(Number);
+    const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+    const back = (weekday + 1) % 7;
+    return startOfDay(addDays(key, -back));
+};
+const startOfMonth = (key) => startOfDay(`${key.slice(0, 7)}-01`);
+const nextMonthKey = (key) => {
+    const [y, m] = key.split('-').map(Number);
+    return m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`;
 };
 
 function playAmount(rate, seconds, rounding) {
@@ -431,8 +450,8 @@ async function rangeReport(from, to) {
     let sales = 0;
     let sessions = 0;
     let seconds = 0;
-    for (let cursor = from; cursor < to; cursor += 86400000) {
-        const day = await dayReport(dateKey(cursor));
+    for (let key = dateKey(from); startOfDay(key) < to; key = addDays(key, 1)) {
+        const day = await dayReport(key);
         days.push({ date: day.date, total: day.total, play: day.play, sales: day.sales, sessions: day.sessions, seconds: day.seconds });
         total = r2(total + day.total);
         play = r2(play + day.play);
@@ -488,17 +507,7 @@ const weekReport = (key) => {
     return rangeReport(from, from + 7 * 86400000);
 };
 
-const startOfMonth = (key) => {
-    const [y, m] = key.split('-').map(Number);
-    return new Date(y, m - 1, 1, 0, 0, 0, 0).getTime();
-};
-
-const monthReport = (key) => {
-    const from = startOfMonth(key);
-    const [y, m] = key.split('-').map(Number);
-    const to = new Date(y, m, 1, 0, 0, 0, 0).getTime();
-    return rangeReport(from, to);
-};
+const monthReport = (key) => rangeReport(startOfMonth(key), startOfDay(nextMonthKey(key)));
 
         if (path === '/api/shifts' && req.method === 'POST') {
             const body = await readBody(req);
