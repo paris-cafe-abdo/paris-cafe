@@ -1,0 +1,95 @@
+// طبقة قاعدة البيانات: SQLite محليًا (بدون أي مكتبات)، وPostgres في الاستضافة.
+// كل الاستعلامات بتتكتب بـ ? والترجمة لـ $1..$n بتحصل هنا.
+let mode = 'sqlite';
+let sqlite = null;
+let pool = null;
+
+const SCHEMA = (pg) => `
+CREATE TABLE IF NOT EXISTS accounts (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  pin_salt TEXT NOT NULL,
+  pin_hash TEXT NOT NULL,
+  pin_enc TEXT,
+  role TEXT NOT NULL DEFAULT 'staff',
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tokens (
+  token TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  expires_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  device INTEGER NOT NULL,
+  started_at BIGINT NOT NULL,
+  rate DOUBLE PRECISION NOT NULL,
+  customer TEXT NOT NULL DEFAULT '',
+  opened_by TEXT,
+  closed_at BIGINT,
+  closed_by TEXT,
+  seconds INTEGER,
+  computed DOUBLE PRECISION,
+  taken DOUBLE PRECISION
+);
+CREATE TABLE IF NOT EXISTS session_orders (
+  id TEXT PRIMARY KEY,
+  seq ${pg ? 'BIGSERIAL' : 'INTEGER'},
+  session_id TEXT NOT NULL,
+  product_id TEXT,
+  name TEXT NOT NULL,
+  price DOUBLE PRECISION NOT NULL,
+  qty INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sales (
+  id TEXT PRIMARY KEY,
+  at BIGINT NOT NULL,
+  lines TEXT NOT NULL,
+  total DOUBLE PRECISION NOT NULL,
+  sold_by TEXT
+);
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_closed ON sessions(closed_at);
+CREATE INDEX IF NOT EXISTS idx_orders_session ON session_orders(session_id);
+`;
+
+export async function initDb({ databaseUrl, sqlitePath }) {
+    if (databaseUrl) {
+        mode = 'postgres';
+        const { default: pg } = await import('pg');
+        pool = new pg.Pool({ connectionString: databaseUrl, max: 4, ssl: databaseUrl.includes('sslmode=require') || process.env.PGSSL === '1' ? { rejectUnauthorized: false } : undefined });
+        await pool.query(SCHEMA(true));
+        return { mode };
+    }
+    mode = 'sqlite';
+    const { DatabaseSync } = await import('node:sqlite');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(String(sqlitePath).replace(/\/[^/]+$/, ''), { recursive: true });
+    sqlite = new DatabaseSync(sqlitePath);
+    sqlite.exec('PRAGMA journal_mode = WAL');
+    sqlite.exec(SCHEMA(false));
+    return { mode };
+}
+
+const isSelect = (sql) => /^\s*(select|with)/i.test(sql);
+
+export async function q(sql, params = []) {
+    if (mode === 'postgres') {
+        let i = 0;
+        const text = sql.replace(/\?/g, () => `$${++i}`);
+        const result = await pool.query(text, params);
+        return { rows: result.rows, rowCount: result.rowCount };
+    }
+    const statement = sqlite.prepare(sql);
+    if (isSelect(sql)) return { rows: statement.all(...params), rowCount: 0 };
+    const info = statement.run(...params);
+    return { rows: [], rowCount: info.changes };
+}
+
+export const one = async (sql, params = []) => (await q(sql, params)).rows[0] || null;
+export const many = async (sql, params = []) => (await q(sql, params)).rows;
+export const run = (sql, params = []) => q(sql, params);

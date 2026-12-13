@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: paris-cafe
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: OWNER_PIN
+        sync: false

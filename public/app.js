@@ -1,0 +1,607 @@
+// كافيه باريس — واجهة الإدارة (بدون أي مكتبات).
+const $ = (sel, root = document) => root.querySelector(sel);
+const app = $('#app');
+const toastEl = $('#toast');
+
+const S = {
+    token: localStorage.getItem('paris.token') || '',
+    me: null,
+    data: null,
+    view: { name: 'board' },
+    cart: {},
+    flash: '',
+    error: '',
+    form: { loginName: '', loginPin: '', newName: '', newPin: '', closeValue: '', customer: '', restore: '', setupName: '', setupPin: '', setupPin2: '' },
+    setup: null,
+    products: null,
+};
+
+const r2 = (n) => Math.round(n * 100) / 100;
+const money = (n) => {
+    const v = r2(Number(n) || 0);
+    return (Number.isInteger(v) ? String(v) : v.toFixed(2)) + ' ج.م';
+};
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function duration(total) {
+    const s = Math.max(0, Math.floor(total));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}` : `${m}:${String(sec).padStart(2, '0')}`;
+}
+
+function spoken(seconds) {
+    const s = Math.max(0, Math.floor(seconds));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const parts = [];
+    if (h === 1) parts.push('ساعة');
+    else if (h === 2) parts.push('ساعتين');
+    else if (h > 2) parts.push(`${h} ساعات`);
+    if (m === 1) parts.push('دقيقة');
+    else if (m === 2) parts.push('دقيقتين');
+    else if (m > 2) parts.push(`${m} دقايق`);
+    if (!parts.length) {
+        const sec = s % 60;
+        return sec <= 1 ? 'أقل من دقيقة' : `${sec} ثانية`;
+    }
+    return parts.join(' و');
+}
+
+const clock = (ts) => {
+    const d = new Date(ts);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+};
+
+async function api(path, method = 'GET', body) {
+    const res = await fetch(path, {
+        method,
+        headers: { 'content-type': 'application/json', ...(S.token ? { authorization: `Bearer ${S.token}` } : {}) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    let payload = null;
+    try { payload = await res.json(); } catch { payload = null; }
+    if (!res.ok) {
+        if (res.status === 401 && path !== '/api/login') {
+            S.token = '';
+            localStorage.removeItem('paris.token');
+            S.me = null;
+            S.view = { name: 'board' };
+            render();
+        }
+        const error = new Error((payload && payload.error) || 'حصل خطأ');
+        if (payload) { error.needsSetup = payload.needsSetup; error.ownerName = payload.ownerName; }
+        throw error;
+    }
+    return payload;
+}
+
+function toast(text) {
+    S.flash = text;
+    render();
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => { S.flash = ''; render(); }, 5000);
+}
+
+// ---------------- data ----------------
+async function refresh() {
+    if (!S.token) return;
+    try {
+        const data = await api('/api/state');
+        S.data = data;
+        S.me = data.me;
+        if (!S.products) S.products = data.settings.products.map((p) => ({ ...p }));
+        const active = document.activeElement;
+        const typing = active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA');
+        if (!typing) render();
+    } catch (error) {
+        S.error = error.message;
+        render();
+    }
+}
+
+// ---------------- views ----------------
+function setupView() {
+    return `<div class="login">
+        <h1>كافيه باريس</h1>
+        <p class="muted" style="text-align:center">أول تشغيل: حدد اسمك والرقم السري بتاعك</p>
+        <div class="field"><label for="sn">اسمك</label><input id="sn" data-f="setupName" value="${esc(S.form.setupName)}" autocomplete="name"></div>
+        <div class="field"><label for="sp">الرقم السري (4 لـ8 أرقام)</label><input id="sp" data-f="setupPin" type="password" inputmode="numeric" value="${esc(S.form.setupPin)}"></div>
+        <div class="field"><label for="sp2">تأكيد الرقم</label><input id="sp2" data-f="setupPin2" type="password" inputmode="numeric" value="${esc(S.form.setupPin2)}"></div>
+        ${S.error ? `<p class="error">${esc(S.error)}</p>` : ''}
+        <button class="btn primary" data-a="setup">حفظ وابدأ</button>
+    </div>`;
+}
+
+function loginView() {
+    return `<div class="login">
+        <h1>كافيه باريس</h1>
+        <p class="muted" style="text-align:center">ادخل باسمك والرقم السري</p>
+        <div class="field"><label for="ln">الاسم</label><input id="ln" data-f="loginName" value="${esc(S.form.loginName)}" autocomplete="username"></div>
+        <div class="field"><label for="lp">الرقم السري</label><input id="lp" data-f="loginPin" type="password" inputmode="numeric" value="${esc(S.form.loginPin)}" autocomplete="current-password"></div>
+        ${S.error ? `<p class="error">${esc(S.error)}</p>` : ''}
+        <button class="btn primary" data-a="login">دخول</button>
+    </div>`;
+}
+
+function header() {
+    const owner = S.me && S.me.role === 'owner';
+    const today = new Date().toLocaleDateString('ar-EG-u-nu-latn', { weekday: 'long', day: 'numeric', month: 'long' });
+    const tabs = [['board', 'الأجهزة'], ['sale', 'بيع سريع']];
+    if (owner) tabs.push(['day', 'حساب اليوم'], ['settings', 'الإعدادات']);
+    const current = S.view.name === 'device' || S.view.name === 'close' ? 'board' : S.view.name;
+    return `<h1>كافيه باريس</h1>
+    <p class="head-fact">${esc(today)} · ${esc(owner ? S.data.settings.ownerName : 'موظف')}</p>
+    <p class="intro">اضغط على جهاز فاضي تبدأ جلسة، والوقت والمبلغ بيزيدوا مع الساعة. كل حاجة بتتسجل في يومية النهارده.</p>
+    <div class="bar">
+        <nav class="tabs">${tabs.map(([id, label]) => `<button class="tab" data-a="tab:${id}" aria-current="${current === id ? 'page' : 'false'}">${label}</button>`).join('')}</nav>
+        <div class="role"><span class="muted">${esc(S.me.name)}</span><button class="btn ghost small" data-a="logout">خروج</button></div>
+    </div>`;
+}
+
+function boardView() {
+    const { settings, active } = S.data;
+    const byDevice = {};
+    active.forEach((s) => { byDevice[s.device] = s; });
+    const busy = active.length;
+    const openValue = r2(active.reduce((sum, s) => sum + s.computed + s.ordersTotal, 0));
+    const owner = S.me.role === 'owner';
+    const strip = `<div class="strip">
+        <div><span class="k">شغال دلوقتي</span><span class="v">${busy} من ${settings.devices.length}</span></div>
+        <div><span class="k">فاضي</span><span class="v">${settings.devices.length - busy}</span></div>
+        <div><span class="k">قيمة الجلسات المفتوحة</span><span class="v">${money(openValue)}</span></div>
+        ${owner ? `<div><span class="k">تحصيل النهارده</span><span class="v teal">${money(S.data.day.total)}</span></div>` : ''}
+    </div>`;
+    const cards = settings.devices.map((name, index) => {
+        const n = index + 1;
+        const s = byDevice[n];
+        if (!s) {
+            return `<div class="card">
+                <div class="card-top"><span class="name">${esc(name)}</span><span class="pill">فاضي</span></div>
+                <p class="muted">جاهز لعميل جديد</p>
+                <button class="btn primary" data-a="start:${n}">ابدأ جلسة</button>
+            </div>`;
+        }
+        return `<div class="card busy">
+            <div class="card-top"><span class="name">${esc(name)}</span><span class="pill busy">شغال</span></div>
+            <div class="timer">${duration(s.seconds)}</div>
+            <p class="muted">${esc(s.customer || 'بدأ ' + clock(s.startedAt))}${s.orders.length ? ` · ${s.orders.reduce((a, o) => a + o.qty, 0)} طلب` : ''}</p>
+            <div class="money-line"><span>اللعب <b>${money(s.computed)}</b></span>${s.ordersTotal ? `<span>الطلبات <b>${money(s.ordersTotal)}</b></span>` : ''}</div>
+            <button class="btn primary" data-a="open:${n}">الحساب والطلبات</button>
+        </div>`;
+    }).join('');
+    return `${strip}<div class="grid">${cards}</div>`;
+}
+
+function deviceView() {
+    const n = S.view.device;
+    const s = S.data.active.find((x) => x.device === n);
+    if (!s) { S.view = { name: 'board' }; return boardView(); }
+    const settings = S.data.settings;
+    const cats = settings.categories.map((cat) => {
+        const items = settings.products.filter((p) => p.category === cat && p.price !== null);
+        if (!items.length) return '';
+        return `<div class="block"><p class="cat-label">${esc(cat)}</p><div class="chips">${items.map((p) => `<button class="chip" data-a="add:${esc(p.id)}"><span>${esc(p.name)}</span><span class="price">${money(p.price)}</span></button>`).join('')}</div></div>`;
+    }).join('');
+    const lines = s.orders.map((o) => `<div class="line">
+        <div class="line-main"><span class="line-name">${esc(o.name)}</span><span class="line-note">${money(o.price)} للواحد</span></div>
+        <div class="qty"><button data-a="qty:${esc(o.id)}:-1">−</button><span>${o.qty}</span><button data-a="qty:${esc(o.id)}:1">+</button></div>
+        <span class="line-total">${money(o.price * o.qty)}</span>
+        <button class="x" data-a="rm:${esc(o.id)}">×</button>
+    </div>`).join('');
+    return `<div class="panel">
+        <div class="panel-top">
+            <div><p class="kicker">جلسة شغالة</p><h3>${esc(settings.devices[n - 1])}</h3></div>
+            <button class="btn ghost small" data-a="back">رجوع للأجهزة</button>
+        </div>
+        <div class="figures">
+            <div class="figure"><span class="k">الوقت</span><span class="v big">${duration(s.seconds)}</span><span class="n">${spoken(s.seconds)}</span></div>
+            <div class="figure"><span class="k">وقت اللعب</span><span class="v">${money(s.computed)}</span><span class="n">بالساعة ${money(s.rate)} · بدأ ${clock(s.startedAt)}</span></div>
+            <div class="figure"><span class="k">الطلبات</span><span class="v">${money(s.ordersTotal)}</span><span class="n">${s.orders.reduce((a, o) => a + o.qty, 0)} طلب</span></div>
+        </div>
+        <div class="block"><div class="field"><label for="cust">اسم العميل (اختياري)</label><input id="cust" data-f="customer" value="${esc(S.form.customer || '')}" placeholder="مثال: محمد"></div></div>
+        <div class="block"><p class="block-label">طلبات الجلسة</p>${lines || '<p class="empty">مفيش طلبات على الجلسة دي.</p>'}</div>
+        <div class="block"><p class="block-label">ضيف طلب</p>${cats || '<p class="empty">مفيش منتجات بأسعار. ضيف منتجاتك من الإعدادات.</p>'}</div>
+        <div class="block"><button class="btn primary" data-a="close">الحساب والدفع</button><p class="muted">الإجمالي دلوقتي ${money(s.computed + s.ordersTotal)}</p></div>
+    </div>`;
+}
+
+function closeView() {
+    const n = S.view.device;
+    const s = S.data.active.find((x) => x.device === n);
+    if (!s) { S.view = { name: 'board' }; return boardView(); }
+    const rate = s.rate;
+    const candidates = [0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 8]
+        .map((h) => ({ h, amount: r2(rate * h) }))
+        .sort((a, b) => Math.abs(a.amount - s.computed) - Math.abs(b.amount - s.computed))
+        .slice(0, 4)
+        .sort((a, b) => a.amount - b.amount);
+    const value = S.form.closeValue === '' ? s.computed : Number(String(S.form.closeValue).replace(',', '.'));
+    const total = Number.isFinite(value) ? r2(value + s.ordersTotal) : null;
+    const diff = Number.isFinite(value) ? r2(value - s.computed) : 0;
+    const labels = { 0.5: 'نص ساعة', 1: 'ساعة', 1.5: 'ساعة ونص', 2: 'ساعتين', 2.5: 'ساعتين ونص' };
+    return `<div class="panel">
+        <div class="panel-top">
+            <div><p class="kicker">قفل الحساب</p><h3>${esc(S.data.settings.devices[n - 1])}</h3></div>
+            <button class="btn ghost small" data-a="back-device">رجوع</button>
+        </div>
+        <div class="figures">
+            <div class="figure"><span class="k">مدة اللعب</span><span class="v">${duration(s.seconds)}</span><span class="n">${spoken(s.seconds)} · من ${clock(s.startedAt)}</span></div>
+            <div class="figure"><span class="k">المحسوب بالظبط</span><span class="v big">${money(s.computed)}</span><span class="n">بالساعة ${money(rate)} على الوقت الفعلي</span></div>
+            <div class="figure"><span class="k">الطلبات</span><span class="v">${money(s.ordersTotal)}</span><span class="n">${s.orders.reduce((a, o) => a + o.qty, 0)} طلب</span></div>
+        </div>
+        <div class="block">
+            <p class="block-label">اللي هتاخده على اللعب</p>
+            <div class="chips">
+                <button class="chip" data-a="setclose:${s.computed}"><span>المحسوب</span><span class="price">${money(s.computed)}</span></button>
+                ${candidates.map((c) => `<button class="chip${value === c.amount ? ' on' : ''}" data-a="setclose:${c.amount}"><span>${labels[c.h] || c.h + ' ساعات'}</span><span class="price">${money(c.amount)}</span></button>`).join('')}
+            </div>
+            <div class="field"><label for="cv">المبلغ النهائي للعب (ج.م)</label><input id="cv" data-f="closeValue" inputmode="decimal" value="${esc(S.form.closeValue === '' ? String(s.computed) : S.form.closeValue)}"></div>
+            ${diff !== 0 && Number.isFinite(value) ? `<p class="muted">${diff < 0 ? 'خصم ' + money(Math.abs(diff)) : 'زيادة ' + money(diff)} عن المحسوب، والاتنين بيتسجلوا في اليومية.</p>` : ''}
+        </div>
+        <div class="total"><span>الإجمالي</span><b>${total === null ? '—' : money(total)}</b></div>
+        <div class="block"><button class="btn primary" data-a="confirm-close" ${total === null ? 'disabled' : ''}>تحصيل وانهاء الجلسة</button></div>
+    </div>`;
+}
+
+function saleView() {
+    const settings = S.data.settings;
+    const priced = settings.products.filter((p) => p.price !== null);
+    const lines = priced.filter((p) => (S.cart[p.id] || 0) > 0).map((p) => ({ ...p, qty: S.cart[p.id] }));
+    const total = r2(lines.reduce((a, l) => a + l.price * l.qty, 0));
+    const groups = settings.categories.map((cat) => {
+        const items = priced.filter((p) => p.category === cat);
+        if (!items.length) return '';
+        return `<div class="block"><p class="cat-label">${esc(cat)}</p><div class="chips">${items.map((p) => `<button class="chip${S.cart[p.id] ? ' on' : ''}" data-a="sale-add:${esc(p.id)}"><span>${esc(p.name)}${S.cart[p.id] ? ' · ' + S.cart[p.id] : ''}</span><span class="price">${money(p.price)}</span></button>`).join('')}</div></div>`;
+    }).join('');
+    const cart = lines.length ? `<div class="block"><p class="block-label">السلة</p>${lines.map((l) => `<div class="line">
+        <div class="line-main"><span class="line-name">${esc(l.name)}</span><span class="line-note">${money(l.price)} للواحد</span></div>
+        <div class="qty"><button data-a="sale-qty:${esc(l.id)}:-1">−</button><span>${l.qty}</span><button data-a="sale-qty:${esc(l.id)}:1">+</button></div>
+        <span class="line-total">${money(l.price * l.qty)}</span>
+    </div>`).join('')}</div>` : '';
+    return `<div class="panel">
+        <div class="panel-top"><div><p class="kicker">من غير جهاز</p><h3>بيع سريع</h3></div>${lines.length ? '<button class="btn ghost small" data-a="sale-clear">فضّي السلة</button>' : ''}</div>
+        ${priced.length ? groups : '<p class="empty">مفيش منتجات بأسعار. ضيف مشروباتك من الإعدادات.</p>'}
+        ${cart}
+        <div class="total"><span>الإجمالي</span><b>${money(total)}</b></div>
+        <div class="block"><button class="btn primary" data-a="sale-collect" ${lines.length ? '' : 'disabled'}>تحصيل</button></div>
+    </div>`;
+}
+
+function dayView() {
+    const day = S.data.day;
+    const week = S.view.week || null;
+    const devices = day.byDevice.map((d) => `<div class="line"><div class="line-main"><span class="line-name">${esc(S.data.settings.devices[d.device - 1])}</span><span class="line-note">${d.sessions} جلسة · ${spoken(d.seconds)}</span></div><span class="line-total">${money(d.play)}</span></div>`).join('');
+    const cats = day.byCategory.map((c) => `<div class="line"><div class="line-main"><span class="line-name">${esc(c.name)}</span></div><span class="line-total">${money(c.money)}</span></div>`).join('');
+    const prods = day.byProduct.slice(0, 6).map((p) => `<div class="line"><div class="line-main"><span class="line-name">${esc(p.name)}</span><span class="line-note">${p.qty} قطعة</span></div><span class="line-total">${money(p.money)}</span></div>`).join('');
+    const receipts = day.receipts.slice().reverse().slice(0, 40).map((r) => `<div class="line">
+        <div class="line-main"><span class="line-name">${esc(r.kind === 'sale' ? 'بيع سريع' : S.data.settings.devices[(r.device || 1) - 1] + (r.customer ? ' · ' + r.customer : ''))}</span>
+        <span class="line-note">${clock(r.at)}${r.kind === 'session' ? ' · ' + duration(r.seconds) : ''}${r.orders && r.orders.length ? ' · ' + r.orders.reduce((a, o) => a + o.qty, 0) + ' طلب' : ''}${r.by ? ' · ' + r.by : ''}</span></div>
+        <span class="line-total">${money(r.total)}</span>
+    </div>`).join('');
+    return `<div class="figures day">
+        <div class="figure"><span class="k">تحصيل النهارده</span><span class="v big teal">${money(day.total)}</span><span class="n">${day.receipts.length} حركة</span></div>
+        <div class="figure"><span class="k">وقت اللعب</span><span class="v">${money(day.play)}</span><span class="n">${day.sessions} جلسة · ${spoken(day.seconds)}</span></div>
+        <div class="figure"><span class="k">المبيعات</span><span class="v">${money(day.sales)}</span><span class="n">طلبات ومشروبات</span></div>
+        <div class="figure"><span class="k">جلسات مفتوحة دلوقتي</span><span class="v">${money(r2(S.data.active.reduce((a, s) => a + s.computed + s.ordersTotal, 0)))}</span><span class="n">${S.data.active.length} جهاز لسه بيحسب</span></div>
+    </div>
+    ${day.discount ? `<p class="muted">${day.discount < 0 ? 'خصم ' + money(Math.abs(day.discount)) : 'زيادة ' + money(day.discount)} على إجمالي الجلسات النهارده.</p>` : ''}
+    <div class="block"><p class="block-label">كل جهاز</p>${devices || '<p class="empty">مفيش جلسات مقفولة النهارده لسه.</p>'}</div>
+    <div class="block"><p class="block-label">المبيعات حسب النوع</p>${cats || '<p class="empty">مفيش مبيعات مسجلة النهارده.</p>'}</div>
+    <div class="block"><p class="block-label">الأكثر بيعًا</p>${prods || '<p class="empty">مفيش طلبات مسجلة النهارده.</p>'}</div>
+    <div class="block"><p class="block-label">سجل النهارده</p>${receipts || '<p class="empty">أول ما تقفل جلسة أو تبيع حاجة، هتلاقيها هنا.</p>'}</div>`;
+}
+
+function settingsView() {
+    const s = S.data.settings;
+    const accounts = (S.data.accounts || []).filter((a) => a.role !== 'owner').map((a) => `<div class="line">
+        <div class="line-main"><span class="line-name">${esc(a.name)}</span><span class="line-note">${a.active ? 'شغال' : 'موقوف'}${a.pin ? ' · الرقم السري: ' + esc(a.pin) : ''}</span></div>
+        ${a.pin ? `<button class="btn ghost small" data-a="copy-pin:${esc(a.pin)}">انسخ</button>` : ''}
+        <button class="btn ghost small" data-a="reset-pin:${esc(a.id)}">رقم جديد</button>
+        <button class="btn ghost small" data-a="toggle-account:${esc(a.id)}:${a.active ? 0 : 1}">${a.active ? 'وقف' : 'شغّل'}</button>
+    </div>`).join('');
+    const products = s.categories.map((cat) => {
+        const items = s.products.filter((p) => p.category === cat);
+        return `<div class="block">
+            <p class="cat-label">${esc(cat)}</p>
+            ${items.map((p) => `<div class="edit-row">
+                <div class="field"><label>المنتج</label><input data-p="${esc(p.id)}" data-k="name" value="${esc(p.name)}"></div>
+                <div class="field"><label>السعر (ج.م)</label><input data-p="${esc(p.id)}" data-k="price" inputmode="decimal" value="${p.price === null ? '' : p.price}"></div>
+                <button class="x" data-a="del-product:${esc(p.id)}">×</button>
+            </div>`).join('')}
+            <button class="btn ghost small" data-a="add-product:${esc(cat)}">ضيف في ${esc(cat)}</button>
+        </div>`;
+    }).join('');
+    return `<div class="block">
+        <p class="block-label">السعر</p>
+        <div class="field"><label>سعر ساعة اللعب (ج.م)</label><input data-s="hourly" inputmode="decimal" value="${s.hourly}"></div>
+        <p class="muted">بيتطبق على الجلسات الجديدة. الجلسة الشغالة بتكمل بسعرها.</p>
+        <p class="block-label">طريقة حساب الوقت</p>
+        <div class="row-buttons">
+            ${[['exact', 'بالوقت الفعلي'], ['half', 'لأقرب نص ساعة فوق'], ['hour', 'لأقرب ساعة فوق']].map(([v, l]) => `<button class="btn small ${s.rounding === v ? 'primary' : ''}" data-a="rounding:${v}">${l}</button>`).join('')}
+        </div>
+        <p class="muted">على الوقت الفعلي: ساعة وربع بالسعر الحالي = ${money((s.hourly * 75) / 60)}. والموظف يقدر يعدّل المبلغ وقت القفل.</p>
+    </div>
+    <div class="block"><p class="block-label">المنتجات</p>${products}</div>
+    <div class="block">
+        <p class="block-label">أنواع المنتجات</p>
+        <div class="two">${s.categories.map((cat, i) => `<div class="field"><label>نوع ${i + 1}</label><input data-cat="${i}" value="${esc(cat)}"></div>`).join('')}</div>
+        <button class="btn ghost small" data-a="add-category">ضيف نوع</button>
+    </div>
+    <div class="block">
+        <p class="block-label">الأجهزة</p>
+        <div class="two">${s.devices.map((d, i) => `<div class="field"><label>جهاز ${i + 1}</label><input data-dev="${i}" value="${esc(d)}"></div>`).join('')}</div>
+    </div>
+    <div class="block">
+        <p class="block-label">الدخول</p>
+        <div class="field"><label>اسم صاحب المحل</label><input data-s="ownerName" value="${esc(s.ownerName)}"></div>
+        <p class="block-label">الموظفين</p>
+        ${accounts || '<p class="empty">مفيش موظفين مسجلين.</p>'}
+        <div class="two">
+            <div class="field"><label>اسم الموظف</label><input data-f="newName" value="${esc(S.form.newName)}"></div>
+            <div class="field"><label>الرقم السري (سيتم توليده لو سايبه فاضي)</label><input data-f="newPin" inputmode="numeric" value="${esc(S.form.newPin)}"></div>
+        </div>
+        <button class="btn small" data-a="add-account">ضيف موظف</button>
+    </div>`;
+}
+
+function render() {
+    if (!S.token) {
+        app.innerHTML = S.setup ? setupView() : loginView();
+        return;
+    }
+    if (!S.data) {
+        app.innerHTML = '<p class="muted">بنجهّب البيانات…</p>';
+        return;
+    }
+    const owner = S.me.role === 'owner';
+    let body = '';
+    if (S.view.name === 'device') body = deviceView();
+    else if (S.view.name === 'close') body = closeView();
+    else if (S.view.name === 'sale') body = saleView();
+    else if (S.view.name === 'day' && owner) body = dayView();
+    else if (S.view.name === 'settings' && owner) body = settingsView();
+    else body = boardView();
+    app.innerHTML = `${header()}${S.flash ? `<p class="flash">${esc(S.flash)}</p>` : ''}${body}
+        <p class="muted" style="margin-top:28px">${owner ? 'الأسعار والأسماء والمنتجات بتتعدل من الإعدادات. البيانات محفوظة على السيرفر، وكل الأجهزة بتشوف نفس الحاجة.' : 'وضع الموظف: الأجهزة والبيع بس. حساب اليوم والإعدادات لصاحب المحل.'}</p>`;
+}
+
+// ---------------- actions ----------------
+const actions = {
+    async setup() {
+        S.error = '';
+        const pin = S.form.setupPin.trim();
+        if (!/^\d{4,8}$/.test(pin)) { S.error = 'الرقم السري 4 لـ8 أرقام'; render(); return; }
+        if (pin !== S.form.setupPin2.trim()) { S.error = 'الرقمين مش زي بعض'; render(); return; }
+        try {
+            const res = await api('/api/setup', 'POST', { pin, name: S.form.setupName.trim() });
+            S.token = res.token;
+            localStorage.setItem('paris.token', res.token);
+            S.setup = false;
+            S.form.setupPin = '';
+            S.form.setupPin2 = '';
+            await refresh();
+            render();
+        } catch (error) {
+            S.error = error.message;
+            render();
+        }
+    },
+    async login() {
+        S.error = '';
+        try {
+            const res = await api('/api/login', 'POST', { name: S.form.loginName.trim(), pin: S.form.loginPin.trim() });
+            S.token = res.token;
+            localStorage.setItem('paris.token', res.token);
+            S.form.loginPin = '';
+            await refresh();
+            render();
+        } catch (error) {
+            if (error.needsSetup) { S.setup = true; S.form.setupName = error.ownerName || S.form.loginName; }
+            S.error = error.message;
+            render();
+        }
+    },
+    async logout() {
+        try { await api('/api/logout', 'POST'); } catch {}
+        S.token = '';
+        localStorage.removeItem('paris.token');
+        S.data = null;
+        S.me = null;
+        S.view = { name: 'board' };
+        render();
+    },
+    tab(id) { S.view = { name: id }; S.cart = {}; render(); },
+    back() { S.view = { name: 'board' }; render(); },
+    'back-device'() { S.view = { name: 'device', device: S.view.device }; S.form.closeValue = ''; render(); },
+    async start(n) {
+        try {
+            const res = await api('/api/sessions', 'POST', { device: Number(n) });
+            S.view = { name: 'device', device: Number(n), sid: res.id };
+            S.form.customer = '';
+            await refresh();
+        } catch (error) { toast(error.message); }
+    },
+    async open(n) { S.view = { name: 'device', device: Number(n) }; S.form.customer = ''; render(); },
+    close() { S.form.closeValue = ''; S.view = { name: 'close', device: S.view.device }; render(); },
+    setclose(v) { S.form.closeValue = String(v); render(); },
+    async add(pid) {
+        const s = S.data.active.find((x) => x.device === S.view.device);
+        if (!s) return;
+        await api(`/api/sessions/${s.id}/orders`, 'POST', { productId: pid });
+        await refresh();
+    },
+    async qty(lineId, delta) {
+        const s = S.data.active.find((x) => x.device === S.view.device);
+        if (!s) return;
+        const line = s.orders.find((o) => o.id === lineId);
+        await api(`/api/sessions/${s.id}/orders`, 'POST', { productId: line.product_id, delta: Number(delta) });
+        await refresh();
+    },
+    async rm(lineId) {
+        const s = S.data.active.find((x) => x.device === S.view.device);
+        if (!s) return;
+        const line = s.orders.find((o) => o.id === lineId);
+        await api(`/api/sessions/${s.id}/orders`, 'POST', { productId: line.product_id, delta: -(line.qty + 1) });
+        await refresh();
+    },
+    async 'confirm-close'() {
+        const s = S.data.active.find((x) => x.device === S.view.device);
+        if (!s) return;
+        const raw = S.form.closeValue;
+        const value = raw === '' ? s.computed : Number(String(raw).replace(',', '.'));
+        try {
+            const res = await api(`/api/sessions/${s.id}/close`, 'POST', { taken: value });
+            S.view = { name: 'board' };
+            S.form.closeValue = '';
+            await refresh();
+            toast(`اتقفل الحساب على ${money(res.taken + res.orders)}`);
+        } catch (error) { toast(error.message); }
+    },
+    'sale-add'(pid) { S.cart[pid] = (S.cart[pid] || 0) + 1; render(); },
+    'sale-qty'(pid, delta) {
+        S.cart[pid] = (S.cart[pid] || 0) + Number(delta);
+        if (S.cart[pid] <= 0) delete S.cart[pid];
+        render();
+    },
+    'sale-clear'() { S.cart = {}; render(); },
+    async 'sale-collect'() {
+        const lines = Object.entries(S.cart).map(([productId, qty]) => ({ productId, qty }));
+        if (!lines.length) return;
+        try {
+            const res = await api('/api/sales', 'POST', { lines });
+            S.cart = {};
+            await refresh();
+            toast(`اتسجل بيع بـ ${money(res.total)}`);
+        } catch (error) { toast(error.message); }
+    },
+    async rounding(v) { await api('/api/settings', 'PUT', { rounding: v }); await refresh(); },
+    async 'add-category'() {
+        const s = S.data.settings;
+        await api('/api/settings', 'PUT', { categories: [...s.categories, `نوع ${s.categories.length + 1}`] });
+        await refresh();
+    },
+    async 'add-product'(cat) {
+        const s = S.data.settings;
+        const id = 'p-' + Math.random().toString(36).slice(2, 8);
+        await api('/api/settings', 'PUT', { products: [...s.products, { id, name: '', price: null, category: cat }] });
+        await refresh();
+    },
+    async 'del-product'(id) {
+        const s = S.data.settings;
+        await api('/api/settings', 'PUT', { products: s.products.filter((p) => p.id !== id) });
+        await refresh();
+    },
+    async 'add-account'() {
+        try {
+            const res = await api('/api/accounts', 'POST', { name: S.form.newName.trim(), pin: S.form.newPin.trim() });
+            S.form.newName = '';
+            S.form.newPin = '';
+            await refresh();
+            toast(`اتضاف الموظف · رقمه السري: ${res.pin}`);
+        } catch (error) { toast(error.message); }
+    },
+    async 'copy-pin'(pin) {
+        try { await navigator.clipboard.writeText(pin); toast('اتنسخ الرقم'); } catch { toast('انسخه من الشاشة: ' + pin); }
+    },
+    async 'reset-pin'(id) {
+        try {
+            const res = await api(`/api/accounts/${id}`, 'PATCH', { pin: '' });
+            await refresh();
+            toast(`الرقم الجديد: ${res.pin}`);
+        } catch (error) { toast(error.message); }
+    },
+    async 'toggle-account'(id, active) {
+        await api(`/api/accounts/${id}`, 'PATCH', { active: Number(active) === 1 });
+        await refresh();
+    },
+};
+
+document.addEventListener('click', async (event) => {
+    const el = event.target.closest('[data-a]');
+    if (!el) return;
+    const [name, ...args] = el.dataset.a.split(':');
+    const fn = actions[name];
+    if (!fn) return;
+    event.preventDefault();
+    try { await fn(...args); } catch (error) { toast(error.message); }
+});
+
+document.addEventListener('input', (event) => {
+    const el = event.target;
+    if (el.dataset.f) S.form[el.dataset.f] = el.value;
+});
+
+document.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !S.token) { event.preventDefault(); actions.login(); }
+});
+
+document.addEventListener('focusout', async (event) => {
+    const el = event.target;
+    if (el.dataset.s) {
+        const value = el.dataset.s === 'hourly' ? Number(String(el.value).replace(',', '.')) : el.value;
+        try {
+            await api('/api/settings', 'PUT', { [el.dataset.s]: value });
+            await refresh();
+        } catch (error) { toast(error.message); }
+    }
+    if (el.dataset.p) {
+        const id = el.dataset.p;
+        const key = el.dataset.k;
+        const s = S.data.settings;
+        const products = s.products.map((p) => {
+            if (p.id !== id) return p;
+            if (key === 'price') {
+                const n = Number(String(el.value).replace(',', '.'));
+                return { ...p, price: el.value.trim() === '' || !Number.isFinite(n) ? null : r2(n) };
+            }
+            return { ...p, name: el.value };
+        });
+        await api('/api/settings', 'PUT', { products });
+        await refresh();
+    }
+    if (el.dataset.cat !== undefined) {
+        const index = Number(el.dataset.cat);
+        const s = S.data.settings;
+        const old = s.categories[index];
+        const next = el.value;
+        const categories = s.categories.map((c, i) => (i === index ? next : c));
+        const products = s.products.map((p) => (p.category === old ? { ...p, category: next } : p));
+        await api('/api/settings', 'PUT', { categories, products });
+        await refresh();
+    }
+    if (el.dataset.dev !== undefined) {
+        const index = Number(el.dataset.dev);
+        const s = S.data.settings;
+        await api('/api/settings', 'PUT', { devices: s.devices.map((d, i) => (i === index ? el.value : d)) });
+        await refresh();
+    }
+    if (el.id === 'cust') {
+        const s = S.data.active.find((x) => x.device === S.view.device);
+        if (s) { await api(`/api/sessions/${s.id}`, 'PATCH', { customer: el.value }); await refresh(); }
+    }
+    render();
+});
+
+// ticking clock for open sessions
+setInterval(() => {
+    if (S.data && (S.view.name === 'board' || S.view.name === 'device' || S.view.name === 'close')) {
+        const now = Date.now();
+        S.data.active.forEach((s) => { s.seconds = Math.max(0, Math.floor((now - s.startedAt) / 1000)); });
+        S.data.active.forEach((s) => { s.computed = S.data.settings.rounding === 'half' ? r2(Math.ceil(s.seconds / 1800) * (s.rate / 2)) : S.data.settings.rounding === 'hour' ? r2(Math.ceil(s.seconds / 3600) * s.rate) : r2((s.rate * s.seconds) / 3600); });
+        const active = document.activeElement;
+        if (!active || (active.tagName !== 'INPUT' && active.tagName !== 'TEXTAREA')) render();
+    }
+}, 1000);
+
+setInterval(refresh, 3000);
+if (S.token) {
+    refresh();
+} else {
+    fetch('/api/setup').then((r) => r.json()).then((info) => {
+        S.setup = !!info.needsSetup;
+        S.form.setupName = info.ownerName || 'سعد';
+        render();
+    }).catch(() => render());
+}

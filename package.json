@@ -1,0 +1,15 @@
+{
+  "name": "paris-cafe",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "نظام إدارة كافيه باريس",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node server.mjs",
+    "backup": "node backup.mjs"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
+  }
+}
