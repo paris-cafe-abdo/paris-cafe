@@ -529,6 +529,7 @@ const ACTION_LABELS = {
     'session.planned': 'غيّر المدة',
     'session.customer': 'اسم العميل',
     'session.order': 'طلب',
+    'session.order.remove': 'شيل طلب',
     'session.close': 'قفل جلسة',
     'sale': 'بيع سريع',
     'settings': 'تعديل الإعدادات',
